@@ -20,7 +20,7 @@ SCENARIOS=(
   "clean-bulk|clean|-workload bulk -size 20MB"
   "rtt50-bulk|rtt50|-workload bulk -size 20MB"
   "rtt50-loss1-bulk|rtt50-loss1|-workload bulk -size 4MB"
-  "burst-bulk|burst2|-workload bulk -size 4MB"
+  "burst-bulk|burst2|-workload bulk -size 2MB"
   "bw10-q1bdp-bulk|bw10-q1bdp|-workload bulk -size 10MB"
   "rtt50-small|rtt50|-workload small -msgsize 100 -rate 500 -duration 10s"
 )

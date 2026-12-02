@@ -25,7 +25,7 @@ between the two binaries is pion/sctp.
 | clean-bulk | none | none | 20 MB |
 | rtt50-bulk | netem delay 25ms | netem delay 25ms | 20 MB |
 | rtt50-loss1-bulk | netem delay 25ms, 1% random loss | same | 4 MB |
-| burst-bulk | netem delay 25ms, Gilbert-Elliott ~2% loss | same | 4 MB |
+| burst-bulk | netem delay 25ms, Gilbert-Elliott ~2% loss | same | 2 MB |
 | bw10-q1bdp-bulk | **tbf 10 Mbit/s, 62.5 KB tail-drop FIFO** (1 BDP) | netem delay 50ms | 10 MB |
 | rtt50-small | netem delay 25ms | netem delay 25ms | 100 B at 500 msg/s for 10 s |
 
