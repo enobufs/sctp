@@ -75,7 +75,7 @@ jobs:
           echo "RUN_SECONDS=$(( $(date +%s) - start ))" >> "$GITHUB_ENV"
 
       - name: Report
-        if: always()
+        if: ${{ !cancelled() }}  # a cancelled run must not overwrite the PR comment with partial results
         run: |
           sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/results" || true
           meta="base \`$BASE_SHA\` vs head \`$HEAD_SHA\` · N=$N per side · netem on \`$(uname -r)\` · \
@@ -96,7 +96,7 @@ jobs:
             ${{ runner.temp }}/summary.json
 
       - name: Sticky PR comment
-        if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
