@@ -18,6 +18,48 @@ This is a separate Go module (`replace github.com/pion/sctp => ../`), so the roo
 tests ignore it. CI copies the head's `bench/` into the base worktree, so the only difference
 between the two binaries is pion/sctp.
 
+## Scenarios
+
+| name | data path (ns-a egress) | return path (ns-b egress) | workload |
+|---|---|---|---|
+| clean-bulk | none | none | 20 MB |
+| rtt50-bulk | netem delay 25ms | netem delay 25ms | 20 MB |
+| rtt50-loss1-bulk | netem delay 25ms, 1% random loss | same | 4 MB |
+| burst-bulk | netem delay 25ms, Gilbert-Elliott ~2% loss | same | 4 MB |
+| bw10-q1bdp-bulk | **tbf 10 Mbit/s, 62.5 KB tail-drop FIFO** (1 BDP) | netem delay 50ms | 10 MB |
+| rtt50-small | netem delay 25ms | netem delay 25ms | 100 B at 500 msg/s for 10 s |
+
+Bulk messages are 16 KiB, reliable and ordered. The sender keeps at most 1 MiB buffered
+(DataChannel-style `bufferedAmount` backpressure).
+
+**bw10-q1bdp-bulk** tests congestion control against a real bottleneck:
+- The data path is rate-limited by `tbf` to 10 Mbit/s. Its FIFO holds 62.5 KB, one bandwidth-delay
+  product (BDP), about 42 full packets. Once the FIFO is full, arriving packets are dropped (tail drop).
+- The whole 50 ms RTT sits on the return path, so the delay line is never part of the bottleneck queue.
+- A good loss-based CC keeps utilization high and causes few drops, with no timeouts. Queueing delay
+  shows up as SRTT above 50 ms. The 1-BDP queue can add at most 50 ms.
+- Caveat: the tbf queue sits on the sender namespace's own veth. For UDP this behaves like a remote
+  router queue: there's no TCP Small Queues, and local drops aren't reported to the socket. A third
+  "router" namespace would be cleaner.
+
+## Metrics
+
+| metric | from | meaning |
+|---|---|---|
+| completion (s) | receiver | Time from the sender calling `Write` for message #0 to the receiver's `Read` returning the last message. Both use one host clock (namespaces share it). It includes slow start, loss recovery, stalls and the last one-way delay. It excludes the handshake and shutdown. |
+| goodput (Mbps) | receiver | payload bytes × 8 / completion. It's the same measurement as completion, so its p and CV are always identical. |
+| link utilization (%) | receiver | goodput / bottleneck rate (bottleneck scenarios only) |
+| sender SRTT mean / p95 (ms) | sender | `Association.SRTT()` sampled every 100 ms. The excess over the base RTT is queueing delay. |
+| retransmitted chunks | sender wire | DATA/I-DATA chunks sent with a TSN that was already sent |
+| data-path drops (pkts) | tc counters | Packets dropped by the qdisc on the data path during the run: netem loss and tail drops |
+| rtx − drops (≈ spurious) | both | More retransmissions than drops means chunks were resent that the network never lost. A resend that is lost again also counts, so read it as approximate. |
+| sender pkts/MB, SACKs/MB | wire | packets on the wire per MB of payload |
+| CPU (ms/MB), allocs (/MB) | both processes | `getrusage` user+sys and `runtime.MemStats.Mallocs`, summed over sender and receiver |
+| latency p50/p90/p99 (ms) | receiver | per message: receive time − send stamp (small workload) |
+
+The sender JSON also has a `trace` array of `{t_ms, cwnd, rwnd, srtt_ms}` every 100 ms, which can be
+used to plot cwnd sawtooth and timeouts. It isn't shown in the table.
+
 ## Run locally (Linux, root)
 
 ```sh

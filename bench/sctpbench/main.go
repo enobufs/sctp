@@ -78,12 +78,48 @@ type Result struct {
 	Goroutines int       `json:"goroutines_end"`
 	Wire       WireStats `json:"wire"`
 
+	// Sender only: SRTT sampled every traceInterval during the transfer.
+	// SRTT above the path's base RTT is queueing delay at the bottleneck.
+	SRTTMeanMs float64  `json:"srtt_mean_ms,omitempty"`
+	SRTTP95Ms  float64  `json:"srtt_p95_ms,omitempty"`
+	Trace      []Sample `json:"trace,omitempty"`
+
 	// Exported association getters (available on all recent revisions).
 	SRTTMs   float64 `json:"srtt_ms"`
 	CWNDEnd  uint32  `json:"cwnd_end"`
 	RWNDEnd  uint32  `json:"rwnd_end"`
 	AssocTxB uint64  `json:"assoc_bytes_sent"`
 	AssocRxB uint64  `json:"assoc_bytes_received"`
+}
+
+// Sample is one point of the sender's congestion-control time series.
+type Sample struct {
+	TMs    int64   `json:"t_ms"`
+	CWND   uint32  `json:"cwnd"`
+	RWND   uint32  `json:"rwnd"`
+	SRTTMs float64 `json:"srtt_ms"`
+}
+
+const traceInterval = 100 * time.Millisecond
+
+// sampleCC records cwnd/rwnd/SRTT until stop is closed.
+func sampleCC(assoc *sctp.Association, stop <-chan struct{}, out chan<- []Sample) {
+	var tr []Sample
+	start := time.Now()
+	tick := time.NewTicker(traceInterval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-stop:
+			out <- tr
+
+			return
+		case now := <-tick.C:
+			tr = append(tr, Sample{
+				TMs: now.Sub(start).Milliseconds(), CWND: assoc.CWND(), RWND: assoc.RWND(), SRTTMs: assoc.SRTT(),
+			})
+		}
+	}
 }
 
 func main() {
@@ -220,7 +256,12 @@ func run(opt options, res *Result) error { //nolint:cyclop
 
 	switch opt.role {
 	case "send":
+		stop, trCh := make(chan struct{}), make(chan []Sample, 1)
+		go sampleCC(assoc, stop, trCh)
 		err = runSender(opt, assoc)
+		close(stop)
+		res.Trace = <-trCh
+		res.SRTTMeanMs, res.SRTTP95Ms = srttStats(res.Trace)
 	case "recv":
 		err = runReceiver(opt, assoc, res)
 	default:
@@ -363,6 +404,22 @@ func runReceiver(opt options, assoc *sctp.Association, res *Result) error {
 	waitDrained(stream, 2*time.Second)
 
 	return nil
+}
+
+func srttStats(tr []Sample) (mean, p95 float64) {
+	v := make([]float64, 0, len(tr))
+	for _, x := range tr {
+		if x.SRTTMs > 0 { // 0 until the first RTT measurement
+			v = append(v, x.SRTTMs)
+			mean += x.SRTTMs
+		}
+	}
+	if len(v) == 0 {
+		return 0, 0
+	}
+	sort.Float64s(v)
+
+	return mean / float64(len(v)), pct(v, 95)
 }
 
 func waitDrained(s *sctp.Stream, max time.Duration) {

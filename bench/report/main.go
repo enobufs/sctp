@@ -43,10 +43,20 @@ type result struct {
 	LatP99Ms    float64 `json:"lat_p99_ms"`
 	CPUSeconds  float64 `json:"cpu_s"`
 	Mallocs     float64 `json:"mallocs"`
+	SRTTMeanMs  float64 `json:"srtt_mean_ms"`
+	SRTTP95Ms   float64 `json:"srtt_p95_ms"`
 	Wire        wire    `json:"wire"`
 }
 
-type run struct{ send, recv result }
+type netResult struct {
+	DataPathDrops  float64 `json:"data_path_drops"`
+	BottleneckMbps float64 `json:"bottleneck_mbps"`
+}
+
+type run struct {
+	send, recv result
+	net        netResult
+}
 
 type metric struct {
 	name         string
@@ -63,10 +73,19 @@ var (
 		{"goodput", "Mbps", true, func(r run) float64 { return r.recv.GoodputMbps }},
 		{"completion", "s", false, func(r run) float64 { return r.recv.CompletionS }},
 		{"retransmitted chunks", "", false, func(r run) float64 { return r.send.Wire.RtxChunksOut }},
+		{"data-path drops", "pkts", false, func(r run) float64 { return r.net.DataPathDrops }},
+		// > 0 means chunks were resent that the network never dropped (or a resend was lost again).
+		{"rtx − drops (≈ spurious)", "", false, func(r run) float64 { return r.send.Wire.RtxChunksOut - r.net.DataPathDrops }},
 		{"sender pkts/MB", "", false, func(r run) float64 { return r.send.Wire.PacketsOut / mb(r) }},
 		{"SACKs/MB", "", false, func(r run) float64 { return r.recv.Wire.SACKsOut / mb(r) }},
 		{"CPU (both)", "ms/MB", false, func(r run) float64 { return (r.send.CPUSeconds + r.recv.CPUSeconds) * 1e3 / mb(r) }},
 		{"allocs (both)", "/MB", false, func(r run) float64 { return (r.send.Mallocs + r.recv.Mallocs) / mb(r) }},
+	}
+	// Shown first for scenarios with a rate-limited, tail-drop bottleneck.
+	bottleneckMetrics = []metric{
+		{"link utilization", "%", true, func(r run) float64 { return r.recv.GoodputMbps / r.net.BottleneckMbps * 100 }},
+		{"sender SRTT mean", "ms", false, func(r run) float64 { return r.send.SRTTMeanMs }},
+		{"sender SRTT p95", "ms", false, func(r run) float64 { return r.send.SRTTP95Ms }},
 	}
 	smallMetrics = []metric{
 		{"latency p50", "ms", false, func(r run) float64 { return r.recv.LatP50Ms }},
@@ -150,7 +169,11 @@ func loadRuns(dir, rev string) (runs []run, failures []string) {
 		case !s.OK || !r.OK:
 			failures = append(failures, fmt.Sprintf("%s: send=%q recv=%q", filepath.Base(rp), s.Error, r.Error))
 		default:
-			runs = append(runs, run{send: s, recv: r})
+			var nr netResult
+			if b, rerr := os.ReadFile(strings.TrimSuffix(sp, ".send.json") + ".net.json"); rerr == nil { //nolint:gosec
+				_ = json.Unmarshal(b, &nr)
+			}
+			runs = append(runs, run{send: s, recv: r, net: nr})
 		}
 	}
 
@@ -164,8 +187,11 @@ func scenarioTable(dir, name string) (string, []map[string]any, error) { //nolin
 		return "", nil, fmt.Errorf("no successful runs (base %d, head %d); failures: %v", len(base), len(head), append(bf, hf...))
 	}
 	metrics := bulkMetrics
-	if base[0].recv.Workload == "small" {
+	switch {
+	case base[0].recv.Workload == "small":
 		metrics = smallMetrics
+	case base[0].net.BottleneckMbps > 0:
+		metrics = append(append([]metric{}, bottleneckMetrics...), bulkMetrics...)
 	}
 
 	var sb strings.Builder
