@@ -308,6 +308,9 @@ func runSender(opt options, assoc *sctp.Association) error { //nolint:cyclop
 	if string(buf[:n]) != doneMarker {
 		return fmt.Errorf("unexpected reply %q", buf[:n])
 	}
+	// Linger past the delayed-ack timer (200 ms) so "done" gets SACKed and
+	// the receiver's drain wait returns promptly.
+	time.Sleep(300 * time.Millisecond)
 
 	return nil
 }
@@ -357,8 +360,7 @@ func runReceiver(opt options, assoc *sctp.Association, res *Result) error {
 		return fmt.Errorf("write done: %w", err)
 	}
 	// Give the done message time to be acknowledged before closing.
-	waitDrained(stream, 5*time.Second)
-	time.Sleep(200 * time.Millisecond)
+	waitDrained(stream, 2*time.Second)
 
 	return nil
 }
