@@ -1,0 +1,443 @@
+// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
+// SPDX-License-Identifier: MIT
+
+// Command sctpbench is one peer of a pion/sctp benchmark run.
+//
+// Run the receiver and the sender with identical workload flags, normally in
+// two network namespaces joined by a netem-impaired veth pair (see ../netns.sh):
+//
+//	sctpbench -role recv -local 10.99.0.2:5000 -remote 10.99.0.1:5000 -workload bulk -size 20MB -out r.json
+//	sctpbench -role send -local 10.99.0.1:5000 -remote 10.99.0.2:5000 -workload bulk -size 20MB -out s.json
+//
+// SCTP runs directly over a connected UDP socket (no DTLS/ICE). Only long-standing
+// public API is used, so the same source builds against old and new pion/sctp revisions.
+package main
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"os"
+	"runtime"
+	"runtime/pprof"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/pion/logging"
+	"github.com/pion/sctp"
+)
+
+const (
+	hdrLen       = 16 // seq(8) + send time unix ns(8)
+	doneMarker   = "done"
+	bufHigh      = 1 << 20
+	bufLow       = 512 << 10
+	streamID     = 1
+	readBufBytes = 1 << 17
+)
+
+type options struct {
+	role, local, remote, workload, out string
+	size                               int64
+	msgSize, rate                      int
+	duration, timeout                  time.Duration
+	cpuProfile, memProfile             string
+	mutexProfile, blockProfile         string
+}
+
+// Result is what each peer writes to -out.
+type Result struct {
+	Role     string `json:"role"`
+	Workload string `json:"workload"`
+	OK       bool   `json:"ok"`
+	Error    string `json:"error,omitempty"`
+
+	// Receiver side.
+	Messages    int64   `json:"messages,omitempty"`
+	Bytes       int64   `json:"bytes,omitempty"`
+	CompletionS float64 `json:"completion_s,omitempty"` // first send -> last receive
+	GoodputMbps float64 `json:"goodput_mbps,omitempty"`
+	LatP50Ms    float64 `json:"lat_p50_ms,omitempty"`
+	LatP90Ms    float64 `json:"lat_p90_ms,omitempty"`
+	LatP99Ms    float64 `json:"lat_p99_ms,omitempty"`
+	LatMaxMs    float64 `json:"lat_max_ms,omitempty"`
+
+	// Both sides.
+	SetupS     float64   `json:"setup_s"`
+	CPUSeconds float64   `json:"cpu_s"`
+	Mallocs    uint64    `json:"mallocs"`
+	AllocBytes uint64    `json:"alloc_bytes"`
+	Goroutines int       `json:"goroutines_end"`
+	Wire       WireStats `json:"wire"`
+
+	// Exported association getters (available on all recent revisions).
+	SRTTMs   float64 `json:"srtt_ms"`
+	CWNDEnd  uint32  `json:"cwnd_end"`
+	RWNDEnd  uint32  `json:"rwnd_end"`
+	AssocTxB uint64  `json:"assoc_bytes_sent"`
+	AssocRxB uint64  `json:"assoc_bytes_received"`
+}
+
+func main() {
+	opt := parseFlags()
+	res := Result{Role: opt.role, Workload: opt.workload}
+	err := run(opt, &res)
+	if err != nil {
+		res.Error = err.Error()
+		log.Printf("sctpbench %s: %v", opt.role, err)
+	}
+	res.OK = err == nil
+	if werr := writeJSON(opt.out, &res); werr != nil {
+		log.Fatal(werr)
+	}
+	if err != nil {
+		os.Exit(1)
+	}
+}
+
+func parseFlags() options {
+	var opt options
+	var size string
+	flag.StringVar(&opt.role, "role", "", "send or recv")
+	flag.StringVar(&opt.local, "local", "", "local UDP addr")
+	flag.StringVar(&opt.remote, "remote", "", "remote UDP addr")
+	flag.StringVar(&opt.workload, "workload", "bulk", "bulk | small")
+	flag.StringVar(&size, "size", "20MB", "bulk: total bytes (KB/MB suffix ok)")
+	flag.IntVar(&opt.msgSize, "msgsize", 0, "message size in bytes (default bulk 16384, small 100)")
+	flag.IntVar(&opt.rate, "rate", 500, "small: messages per second")
+	flag.DurationVar(&opt.duration, "duration", 10*time.Second, "small: send duration")
+	flag.DurationVar(&opt.timeout, "timeout", 3*time.Minute, "abort the run after this long")
+	flag.StringVar(&opt.out, "out", "", "result JSON path (default stdout)")
+	flag.StringVar(&opt.cpuProfile, "cpuprofile", "", "write CPU profile")
+	flag.StringVar(&opt.memProfile, "memprofile", "", "write allocs profile")
+	flag.StringVar(&opt.mutexProfile, "mutexprofile", "", "write mutex profile")
+	flag.StringVar(&opt.blockProfile, "blockprofile", "", "write block profile")
+	flag.Parse()
+
+	n, err := parseSize(size)
+	if err != nil {
+		log.Fatalf("-size: %v", err)
+	}
+	opt.size = n
+	if opt.msgSize == 0 {
+		opt.msgSize = 16384
+		if opt.workload == "small" {
+			opt.msgSize = 100
+		}
+	}
+	if opt.msgSize < hdrLen {
+		log.Fatalf("-msgsize must be >= %d", hdrLen)
+	}
+
+	return opt
+}
+
+func parseSize(s string) (int64, error) {
+	mult := int64(1)
+	u := strings.ToUpper(s)
+	switch {
+	case strings.HasSuffix(u, "MB"):
+		mult, u = 1<<20, strings.TrimSuffix(u, "MB")
+	case strings.HasSuffix(u, "KB"):
+		mult, u = 1<<10, strings.TrimSuffix(u, "KB")
+	}
+	n, err := strconv.ParseInt(u, 10, 64)
+
+	return n * mult, err
+}
+
+// expectedMessages returns how many messages the workload sends.
+func (o options) expectedMessages() int64 {
+	if o.workload == "small" {
+		return int64(o.duration.Seconds() * float64(o.rate))
+	}
+
+	return (o.size + int64(o.msgSize) - 1) / int64(o.msgSize)
+}
+
+func run(opt options, res *Result) error { //nolint:cyclop
+	if opt.workload != "bulk" && opt.workload != "small" {
+		return fmt.Errorf("unknown workload %q", opt.workload)
+	}
+	stopProf, err := startProfiles(opt)
+	if err != nil {
+		return err
+	}
+	defer stopProf()
+
+	laddr, err := net.ResolveUDPAddr("udp", opt.local)
+	if err != nil {
+		return err
+	}
+	raddr, err := net.ResolveUDPAddr("udp", opt.remote)
+	if err != nil {
+		return err
+	}
+	// A connected UDP socket on both ends keeps the peers symmetric and
+	// avoids needing a packet-conn adapter on the server side.
+	udp, err := net.DialUDP("udp", laddr, raddr)
+	if err != nil {
+		return err
+	}
+	_ = udp.SetReadBuffer(4 << 20)
+	_ = udp.SetWriteBuffer(4 << 20)
+	conn := newCountingConn(udp)
+
+	lf := logging.NewDefaultLoggerFactory()
+	lf.DefaultLogLevel = logging.LogLevelError
+	cfg := sctp.Config{NetConn: conn, LoggerFactory: lf, Name: opt.role}
+
+	cpu0 := cpuSeconds()
+	var ms0 runtime.MemStats
+	runtime.ReadMemStats(&ms0)
+	t0 := time.Now()
+
+	var assoc *sctp.Association
+	if opt.role == "send" {
+		assoc, err = sctp.Client(cfg) //nolint:staticcheck // Config API exists on every revision we compare.
+	} else {
+		assoc, err = sctp.Server(cfg) //nolint:staticcheck
+	}
+	if err != nil {
+		return fmt.Errorf("association: %w", err)
+	}
+	res.SetupS = time.Since(t0).Seconds()
+
+	deadline := time.AfterFunc(opt.timeout, func() {
+		log.Printf("timeout after %v, aborting", opt.timeout)
+		assoc.Abort("bench timeout")
+		_ = udp.Close()
+	})
+	defer deadline.Stop()
+
+	switch opt.role {
+	case "send":
+		err = runSender(opt, assoc)
+	case "recv":
+		err = runReceiver(opt, assoc, res)
+	default:
+		err = fmt.Errorf("unknown role %q", opt.role)
+	}
+
+	var ms1 runtime.MemStats
+	runtime.ReadMemStats(&ms1)
+	res.CPUSeconds = cpuSeconds() - cpu0
+	res.Mallocs = ms1.Mallocs - ms0.Mallocs
+	res.AllocBytes = ms1.TotalAlloc - ms0.TotalAlloc
+	res.Goroutines = runtime.NumGoroutine()
+	res.Wire = conn.Stats()
+	res.SRTTMs = assoc.SRTT()
+	res.CWNDEnd = assoc.CWND()
+	res.RWNDEnd = assoc.RWND()
+	res.AssocTxB = assoc.BytesSent()
+	res.AssocRxB = assoc.BytesReceived()
+
+	if opt.memProfile != "" {
+		if perr := writeProfile("allocs", opt.memProfile); perr != nil && err == nil {
+			err = perr
+		}
+	}
+	_ = assoc.Close()
+	_ = udp.Close()
+
+	return err
+}
+
+func runSender(opt options, assoc *sctp.Association) error { //nolint:cyclop
+	stream, err := assoc.OpenStream(streamID, sctp.PayloadTypeWebRTCBinary)
+	if err != nil {
+		return fmt.Errorf("open stream: %w", err)
+	}
+	// DataChannel-style backpressure: keep at most bufHigh bytes queued.
+	lowCh := make(chan struct{}, 1)
+	stream.SetBufferedAmountLowThreshold(bufLow)
+	stream.OnBufferedAmountLow(func() {
+		select {
+		case lowCh <- struct{}{}:
+		default:
+		}
+	})
+
+	total := opt.expectedMessages()
+	msg := make([]byte, opt.msgSize)
+	var interval time.Duration
+	if opt.workload == "small" {
+		interval = time.Second / time.Duration(opt.rate)
+	}
+	start := time.Now()
+	for i := int64(0); i < total; i++ {
+		if interval > 0 {
+			if d := time.Until(start.Add(time.Duration(i) * interval)); d > 0 {
+				time.Sleep(d)
+			}
+		}
+		for stream.BufferedAmount() > bufHigh {
+			select {
+			case <-lowCh:
+			case <-time.After(time.Second):
+			}
+		}
+		n := len(msg)
+		if opt.workload == "bulk" && i == total-1 {
+			if rem := opt.size - i*int64(opt.msgSize); rem >= hdrLen {
+				n = int(rem)
+			}
+		}
+		binary.BigEndian.PutUint64(msg[0:8], uint64(i))                      //nolint:gosec
+		binary.BigEndian.PutUint64(msg[8:16], uint64(time.Now().UnixNano())) //nolint:gosec
+		if _, err = stream.Write(msg[:n]); err != nil {
+			return fmt.Errorf("write #%d: %w", i, err)
+		}
+	}
+
+	// Wait for the receiver to confirm it got everything, so retransmissions
+	// and the sender's CPU for the tail are included.
+	buf := make([]byte, 64)
+	n, err := stream.Read(buf)
+	if err != nil {
+		return fmt.Errorf("waiting for done: %w", err)
+	}
+	if string(buf[:n]) != doneMarker {
+		return fmt.Errorf("unexpected reply %q", buf[:n])
+	}
+
+	return nil
+}
+
+func runReceiver(opt options, assoc *sctp.Association, res *Result) error {
+	stream, err := assoc.AcceptStream()
+	if err != nil {
+		return fmt.Errorf("accept stream: %w", err)
+	}
+	total := opt.expectedMessages()
+	lat := make([]float64, 0, total)
+	buf := make([]byte, readBufBytes)
+	var firstSend int64
+	var bytes int64
+	var lastRecv time.Time
+	for res.Messages < total {
+		n, rerr := stream.Read(buf)
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				rerr = io.ErrUnexpectedEOF
+			}
+
+			return fmt.Errorf("read after %d msgs: %w", res.Messages, rerr)
+		}
+		lastRecv = time.Now()
+		if n < hdrLen {
+			return fmt.Errorf("short message (%d bytes)", n)
+		}
+		sent := int64(binary.BigEndian.Uint64(buf[8:16])) //nolint:gosec
+		if res.Messages == 0 {
+			firstSend = sent
+		}
+		lat = append(lat, float64(lastRecv.UnixNano()-sent)/1e6)
+		bytes += int64(n)
+		res.Messages++
+	}
+	res.Bytes = bytes
+	res.CompletionS = float64(lastRecv.UnixNano()-firstSend) / 1e9
+	if res.CompletionS > 0 {
+		res.GoodputMbps = float64(bytes) * 8 / res.CompletionS / 1e6
+	}
+	sort.Float64s(lat)
+	res.LatP50Ms, res.LatP90Ms, res.LatP99Ms = pct(lat, 50), pct(lat, 90), pct(lat, 99)
+	res.LatMaxMs = lat[len(lat)-1]
+
+	if _, err = stream.Write([]byte(doneMarker)); err != nil {
+		return fmt.Errorf("write done: %w", err)
+	}
+	// Give the done message time to be acknowledged before closing.
+	waitDrained(stream, 5*time.Second)
+	time.Sleep(200 * time.Millisecond)
+
+	return nil
+}
+
+func waitDrained(s *sctp.Stream, max time.Duration) {
+	end := time.Now().Add(max)
+	for s.BufferedAmount() > 0 && time.Now().Before(end) {
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func pct(sorted []float64, p float64) float64 {
+	if len(sorted) == 0 {
+		return 0
+	}
+	idx := int(p / 100 * float64(len(sorted)-1))
+
+	return sorted[idx]
+}
+
+func cpuSeconds() float64 {
+	var ru syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
+		return 0
+	}
+	tv := func(t syscall.Timeval) float64 { return float64(t.Sec) + float64(t.Usec)/1e6 }
+
+	return tv(ru.Utime) + tv(ru.Stime)
+}
+
+func startProfiles(opt options) (func(), error) {
+	var stops []func()
+	if opt.cpuProfile != "" {
+		f, err := os.Create(opt.cpuProfile)
+		if err != nil {
+			return nil, err
+		}
+		if err = pprof.StartCPUProfile(f); err != nil {
+			return nil, err
+		}
+		stops = append(stops, func() { pprof.StopCPUProfile(); _ = f.Close() })
+	}
+	if opt.mutexProfile != "" {
+		runtime.SetMutexProfileFraction(5)
+		stops = append(stops, func() { _ = writeProfile("mutex", opt.mutexProfile) })
+	}
+	if opt.blockProfile != "" {
+		runtime.SetBlockProfileRate(int(time.Microsecond))
+		stops = append(stops, func() { _ = writeProfile("block", opt.blockProfile) })
+	}
+
+	return func() {
+		for _, s := range stops {
+			s()
+		}
+	}, nil
+}
+
+func writeProfile(name, path string) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+
+	return pprof.Lookup(name).WriteTo(f, 0)
+}
+
+func writeJSON(path string, v any) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	if path == "" {
+		_, err = os.Stdout.Write(b)
+
+		return err
+	}
+
+	return os.WriteFile(path, b, 0o600)
+}

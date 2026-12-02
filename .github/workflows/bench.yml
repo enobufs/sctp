@@ -1,0 +1,112 @@
+# SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
+# SPDX-License-Identifier: MIT
+#
+# Benchmark base vs PR head under tc/netem (sctp#520 prototype).
+# Report only: this job never fails because of a regression.
+
+name: Bench
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      base:
+        description: base ref to compare against
+        default: main
+      runs:
+        description: runs per side per scenario
+        default: '5'
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: bench-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      N: ${{ inputs.runs || '5' }}
+      BASE_REF: ${{ github.event.pull_request.base.sha || inputs.base }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Prepare base worktree
+        run: |
+          git worktree add "$RUNNER_TEMP/base" "$BASE_REF"
+          # Base may predate bench/; always use the head's harness so only sctp differs.
+          rm -rf "$RUNNER_TEMP/base/bench"
+          cp -r bench "$RUNNER_TEMP/base/bench"
+          echo "BASE_SHA=$(git -C "$RUNNER_TEMP/base" rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "HEAD_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          for side in base:"$RUNNER_TEMP/base" head:"$GITHUB_WORKSPACE"; do
+            name=${side%%:*} dir=${side#*:}
+            (cd "$dir/bench" && go mod tidy && go build -trimpath -o "$RUNNER_TEMP/bin/sctpbench-$name" ./sctpbench)
+          done
+          (cd bench && go build -o "$RUNNER_TEMP/bin/report" ./report)
+
+      - name: Set up netns + netem
+        run: |
+          sudo apt-get install -y -qq ethtool >/dev/null || true
+          uname -r; tc -V
+          sudo bench/netns.sh up
+
+      - name: Run (interleaved base/head)
+        run: |
+          start=$(date +%s)
+          sudo bench/run.sh "$RUNNER_TEMP/bin/sctpbench-base" "$RUNNER_TEMP/bin/sctpbench-head" \
+            "$RUNNER_TEMP/results" "$N"
+          echo "RUN_SECONDS=$(( $(date +%s) - start ))" >> "$GITHUB_ENV"
+
+      - name: Report
+        if: always()
+        run: |
+          meta="base \`$BASE_SHA\` vs head \`$HEAD_SHA\` · N=$N per side · netem on \`$(uname -r)\` · \
+          bench time ${RUN_SECONDS:-?}s · [run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
+          {
+            echo "<!-- sctp-bench -->"
+            "$RUNNER_TEMP/bin/report" -dir "$RUNNER_TEMP/results" -meta "$meta" -json "$RUNNER_TEMP/results/summary.json"
+          } > "$RUNNER_TEMP/report.md"
+          cat "$RUNNER_TEMP/report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-results
+          path: |
+            ${{ runner.temp }}/results
+            ${{ runner.temp }}/report.md
+
+      - name: Sticky PR comment
+        if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate \
+                 --jq '[.[] | select(.body | startswith("<!-- sctp-bench -->"))][0].id // empty')
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F body=@"$RUNNER_TEMP/report.md" >/dev/null
+          else
+            gh pr comment "$PR" --body-file "$RUNNER_TEMP/report.md"
+          fi
+
+      - name: Tear down
+        if: always()
+        run: sudo bench/netns.sh down
