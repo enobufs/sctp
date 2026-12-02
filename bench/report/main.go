@@ -79,7 +79,10 @@ var (
 	}
 )
 
-const alpha = 0.05
+const (
+	alpha    = 0.05
+	minDelta = 1.0 // percent; smaller significant changes are shown as ~
+)
 
 func main() {
 	dir := flag.String("dir", "results", "results directory")
@@ -98,7 +101,7 @@ func main() {
 		fmt.Fprintf(&sb, "%s\n\n", *meta)
 	}
 	fmt.Fprintf(&sb, "Median of N runs per side. Δ is shown when an exact Mann-Whitney U test gives p < %.2f, "+
-		"otherwise `~`. 🟢 better, 🔴 worse. CV = coefficient of variation (noise). Report only, not a gate.\n\n", alpha)
+		"and |Δ| ≥ %.0f%%, otherwise `~`. 🟢 better, 🔴 worse. CV = coefficient of variation (noise). Report only, not a gate.\n\n", alpha, minDelta)
 
 	var summary []map[string]any
 	for _, sc := range scenarios {
@@ -178,7 +181,7 @@ func scenarioTable(dir, name string) (string, []map[string]any, error) { //nolin
 		if ma != 0 {
 			d = (mb - ma) / math.Abs(ma) * 100
 		}
-		if p < alpha && ma != mb {
+		if p < alpha && math.Abs(d) >= minDelta {
 			mark := "🔴"
 			if (mb > ma) == m.higherBetter {
 				mark = "🟢"

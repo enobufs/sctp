@@ -18,6 +18,7 @@ PROFILE_RUNS=${PROFILE_RUNS:-1} # write pprof files for the first N runs per sid
 # Lossy bulk is 4MB: pion needs ~20-100s for 20MB at 50ms RTT + 1-2% loss (sctp#218).
 SCENARIOS=(
   "clean-bulk|clean|-workload bulk -size 20MB"
+  "rtt50-bulk|rtt50|-workload bulk -size 20MB"
   "rtt50-loss1-bulk|rtt50-loss1|-workload bulk -size 4MB"
   "burst-bulk|burst2|-workload bulk -size 4MB"
   "rtt50-small|rtt50|-workload small -msgsize 100 -rate 500 -duration 10s"
