@@ -77,11 +77,12 @@ jobs:
       - name: Report
         if: always()
         run: |
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/results" || true
           meta="base \`$BASE_SHA\` vs head \`$HEAD_SHA\` · N=$N per side · netem on \`$(uname -r)\` · \
           bench time ${RUN_SECONDS:-?}s · [run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
           {
             echo "<!-- sctp-bench -->"
-            "$RUNNER_TEMP/bin/report" -dir "$RUNNER_TEMP/results" -meta "$meta" -json "$RUNNER_TEMP/results/summary.json"
+            "$RUNNER_TEMP/bin/report" -dir "$RUNNER_TEMP/results" -meta "$meta" -json "$RUNNER_TEMP/summary.json"
           } > "$RUNNER_TEMP/report.md"
           cat "$RUNNER_TEMP/report.md" >> "$GITHUB_STEP_SUMMARY"
 
@@ -92,6 +93,7 @@ jobs:
           path: |
             ${{ runner.temp }}/results
             ${{ runner.temp }}/report.md
+            ${{ runner.temp }}/summary.json
 
       - name: Sticky PR comment
         if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
