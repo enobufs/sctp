@@ -50,6 +50,7 @@ Bulk messages are 16 KiB, reliable and ordered. The sender keeps at most 1 MiB b
 | goodput (Mbps) | receiver | payload bytes × 8 / completion. It's the same measurement as completion, so its p and CV are always identical. |
 | link utilization (%) | receiver | goodput / bottleneck rate (bottleneck scenarios only) |
 | sender SRTT mean / p95 (ms) | sender | `Association.SRTT()` sampled every 100 ms. The excess over the base RTT is queueing delay. |
+| timeouts (mean/run) | sender | T3-rtx timeouts per run. The sender polls `CWND()` every 10 ms and counts each time it enters the 1-MTU range (below 2 MTU). In pion only a T3 timeout sets cwnd that low; initial cwnd and the fast-recovery floor are both about 4 MTU. Back-to-back expiries without recovery count once. The mean, not the median, is shown, so "3 of 5 runs" reads as 0.6. |
 | retransmitted chunks | sender wire | DATA/I-DATA chunks sent with a TSN that was already sent |
 | data-path drops (pkts) | tc counters | Packets dropped by the qdisc on the data path during the run: netem loss and tail drops |
 | rtx − drops (≈ spurious) | both | More retransmissions than drops means chunks were resent that the network never lost. A resend that is lost again also counts, so read it as approximate. |
@@ -58,7 +59,13 @@ Bulk messages are 16 KiB, reliable and ordered. The sender keeps at most 1 MiB b
 | latency p50/p90/p99 (ms) | receiver | per message: receive time − send stamp (small workload) |
 
 The sender JSON also has a `trace` array of `{t_ms, cwnd, rwnd, srtt_ms}` every 100 ms, which can be
-used to plot cwnd sawtooth and timeouts. It isn't shown in the table.
+used to plot the cwnd sawtooth. It isn't shown in the table. It's too coarse to count timeouts: at a
+50 ms RTT, slow start has often doubled cwnd again before the next sample.
+
+**Timeouts drive the wall-clock metrics in the loss and bottleneck scenarios.** On bw10-q1bdp-bulk,
+base pion sometimes overshoots in slow start, loses a retransmission and waits for T3. Runs with a
+timeout land at ~81% utilization and runs without at ~87–89%, so utilization is bimodal. When
+utilization moves, check the timeouts row first.
 
 ## Run locally (Linux, root)
 
@@ -86,6 +93,9 @@ The assumptions are independent runs under identical conditions, which interleav
 
 **What N = 5 can and cannot show.**
 
+- *Implementation.* p is the exact permutation distribution of the rank sum, conditional on ties.
+  It is computed by dynamic programming over doubled midranks, so N = 20+ per side is cheap. For 0/1
+  data, such as "had a timeout", it equals Fisher's exact test.
 - *Few possible p-values.* With 5 vs 5 they are 0.008, 0.016, 0.032, 0.056, … p < 0.05 means at
   most 2 of the 25 base/head pairs are "out of order". p = 0.008 means complete separation: every
   head run was worse (or better) than every base run. It is also the floor and can't go lower.
@@ -108,7 +118,7 @@ The assumptions are independent runs under identical conditions, which interleav
 
 **Why lossy wall-clock is so noisy.** netem's random loss isn't seeded here, so every run sees a
 different loss pattern. With pion's loss recovery, a few runs stall for tens of seconds. Adding runs
-helps only slowly. A fixed loss pattern, or counters such as T3 timeouts, retransmissions and stall time,
+helps only slowly. A fixed loss pattern, or counters such as the timeouts row, retransmissions and stall time,
 would be better signals.
 
 ## CI budget: why N = 5
@@ -136,7 +146,11 @@ why base and head must stay in the same job.
 2. **A matrix with one job per scenario.** Each job still runs base and head interleaved on its own VM,
    so comparisons stay valid. Wall time becomes the slowest scenario instead of the sum. It's free on a
    public repo, but it uses about 5 concurrent jobs per PR.
-3. **Fix lossy scenarios at the source.** Use seeded netem (iproute2 ≥ 6.x), or a fixed-seed vnet
+3. **Targeted re-runs.** When one scenario is borderline, re-run only that scenario with a larger N:
+   Actions → Bench → Run workflow, on the PR branch, with `filter` set to e.g. `bw10` and `runs` to `20`.
+   That's about 6 min for bw10. Dispatch runs get a 120 min timeout and report to the step summary,
+   not the PR comment.
+4. **Fix lossy scenarios at the source.** Use seeded netem (iproute2 ≥ 6.x), or a fixed-seed vnet
    scenario, or count-based metrics. Adding runs is the last resort.
 
 Planned report changes: a Hodges-Lehmann confidence interval for the shift next to Δ, so an

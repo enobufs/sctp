@@ -83,6 +83,10 @@ type Result struct {
 	SRTTMeanMs float64  `json:"srtt_mean_ms,omitempty"`
 	SRTTP95Ms  float64  `json:"srtt_p95_ms,omitempty"`
 	Trace      []Sample `json:"trace,omitempty"`
+	// CwndCollapses counts entries of cwnd into the 1-MTU range. In pion/sctp only
+	// a T3-rtx timeout sets cwnd that low (fast recovery floors it at 4 MTU), so this
+	// is the number of RTO episodes; back-to-back T3 expiries count once.
+	CwndCollapses int `json:"cwnd_collapses"`
 
 	// Exported association getters (available on all recent revisions).
 	SRTTMs   float64 `json:"srtt_ms"`
@@ -100,14 +104,30 @@ type Sample struct {
 	SRTTMs float64 `json:"srtt_ms"`
 }
 
-const traceInterval = 100 * time.Millisecond
+const (
+	traceInterval = 100 * time.Millisecond
+	// pollInterval is how often cwnd is checked for collapses. After a T3 timeout cwnd
+	// stays at 1 MTU for at least one RTT, so 10 ms catches it on every path here.
+	pollInterval = 10 * time.Millisecond
+	// collapseMTUs: cwnd below this many MTUs means a T3 timeout (initial cwnd and
+	// the fast-recovery floor are both >= ~3.7 MTU).
+	collapseMTUs = 2
+)
 
-// sampleCC records cwnd/rwnd/SRTT until stop is closed.
-func sampleCC(assoc *sctp.Association, stop <-chan struct{}, out chan<- []Sample) {
-	var tr []Sample
+type ccTrace struct {
+	samples   []Sample
+	collapses int
+}
+
+// sampleCC records cwnd/rwnd/SRTT every traceInterval and counts cwnd collapses
+// until stop is closed.
+func sampleCC(assoc *sctp.Association, stop <-chan struct{}, out chan<- ccTrace) {
+	var tr ccTrace
 	start := time.Now()
-	tick := time.NewTicker(traceInterval)
+	nextSample := start
+	tick := time.NewTicker(pollInterval)
 	defer tick.Stop()
+	collapsed := false
 	for {
 		select {
 		case <-stop:
@@ -115,9 +135,18 @@ func sampleCC(assoc *sctp.Association, stop <-chan struct{}, out chan<- []Sample
 
 			return
 		case now := <-tick.C:
-			tr = append(tr, Sample{
-				TMs: now.Sub(start).Milliseconds(), CWND: assoc.CWND(), RWND: assoc.RWND(), SRTTMs: assoc.SRTT(),
-			})
+			cwnd := assoc.CWND()
+			low := cwnd > 0 && cwnd < collapseMTUs*assoc.MTU()
+			if low && !collapsed {
+				tr.collapses++
+			}
+			collapsed = low
+			if !now.Before(nextSample) {
+				nextSample = nextSample.Add(traceInterval)
+				tr.samples = append(tr.samples, Sample{
+					TMs: now.Sub(start).Milliseconds(), CWND: cwnd, RWND: assoc.RWND(), SRTTMs: assoc.SRTT(),
+				})
+			}
 		}
 	}
 }
@@ -256,11 +285,12 @@ func run(opt options, res *Result) error { //nolint:cyclop
 
 	switch opt.role {
 	case "send":
-		stop, trCh := make(chan struct{}), make(chan []Sample, 1)
+		stop, trCh := make(chan struct{}), make(chan ccTrace, 1)
 		go sampleCC(assoc, stop, trCh)
 		err = runSender(opt, assoc)
 		close(stop)
-		res.Trace = <-trCh
+		tr := <-trCh
+		res.Trace, res.CwndCollapses = tr.samples, tr.collapses
 		res.SRTTMeanMs, res.SRTTP95Ms = srttStats(res.Trace)
 	case "recv":
 		err = runReceiver(opt, assoc, res)

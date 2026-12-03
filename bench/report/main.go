@@ -45,6 +45,7 @@ type result struct {
 	Mallocs     float64 `json:"mallocs"`
 	SRTTMeanMs  float64 `json:"srtt_mean_ms"`
 	SRTTP95Ms   float64 `json:"srtt_p95_ms"`
+	Collapses   float64 `json:"cwnd_collapses"`
 	Wire        wire    `json:"wire"`
 }
 
@@ -63,6 +64,9 @@ type metric struct {
 	unit         string
 	higherBetter bool
 	fn           func(r run) float64
+	// agg summarizes each side; nil means median. Rare-event counts use mean,
+	// because a median hides "3 of 5 runs" vs "0 of 5 runs".
+	agg func([]float64) float64
 }
 
 func mb(r run) float64 { return r.recv.Bytes / (1 << 20) }
@@ -70,31 +74,33 @@ func mb(r run) float64 { return r.recv.Bytes / (1 << 20) }
 //nolint:gochecknoglobals
 var (
 	bulkMetrics = []metric{
-		{"goodput", "Mbps", true, func(r run) float64 { return r.recv.GoodputMbps }},
-		{"completion", "s", false, func(r run) float64 { return r.recv.CompletionS }},
-		{"retransmitted chunks", "", false, func(r run) float64 { return r.send.Wire.RtxChunksOut }},
-		{"data-path drops", "pkts", false, func(r run) float64 { return r.net.DataPathDrops }},
+		{"goodput", "Mbps", true, func(r run) float64 { return r.recv.GoodputMbps }, nil},
+		{"completion", "s", false, func(r run) float64 { return r.recv.CompletionS }, nil},
+		// T3-rtx timeouts, seen as cwnd collapsing to 1 MTU (sender, polled every 10 ms).
+		{"timeouts (mean/run)", "", false, func(r run) float64 { return r.send.Collapses }, mean},
+		{"retransmitted chunks", "", false, func(r run) float64 { return r.send.Wire.RtxChunksOut }, nil},
+		{"data-path drops", "pkts", false, func(r run) float64 { return r.net.DataPathDrops }, nil},
 		// > 0 means chunks were resent that the network never dropped (or a resend was lost again).
-		{"rtx − drops (≈ spurious)", "", false, func(r run) float64 { return r.send.Wire.RtxChunksOut - r.net.DataPathDrops }},
-		{"sender pkts/MB", "", false, func(r run) float64 { return r.send.Wire.PacketsOut / mb(r) }},
-		{"SACKs/MB", "", false, func(r run) float64 { return r.recv.Wire.SACKsOut / mb(r) }},
-		{"CPU (both)", "ms/MB", false, func(r run) float64 { return (r.send.CPUSeconds + r.recv.CPUSeconds) * 1e3 / mb(r) }},
-		{"allocs (both)", "/MB", false, func(r run) float64 { return (r.send.Mallocs + r.recv.Mallocs) / mb(r) }},
+		{"rtx − drops (≈ spurious)", "", false, func(r run) float64 { return r.send.Wire.RtxChunksOut - r.net.DataPathDrops }, nil},
+		{"sender pkts/MB", "", false, func(r run) float64 { return r.send.Wire.PacketsOut / mb(r) }, nil},
+		{"SACKs/MB", "", false, func(r run) float64 { return r.recv.Wire.SACKsOut / mb(r) }, nil},
+		{"CPU (both)", "ms/MB", false, func(r run) float64 { return (r.send.CPUSeconds + r.recv.CPUSeconds) * 1e3 / mb(r) }, nil},
+		{"allocs (both)", "/MB", false, func(r run) float64 { return (r.send.Mallocs + r.recv.Mallocs) / mb(r) }, nil},
 	}
 	// Shown first for scenarios with a rate-limited, tail-drop bottleneck.
 	bottleneckMetrics = []metric{
-		{"link utilization", "%", true, func(r run) float64 { return r.recv.GoodputMbps / r.net.BottleneckMbps * 100 }},
-		{"sender SRTT mean", "ms", false, func(r run) float64 { return r.send.SRTTMeanMs }},
-		{"sender SRTT p95", "ms", false, func(r run) float64 { return r.send.SRTTP95Ms }},
+		{"link utilization", "%", true, func(r run) float64 { return r.recv.GoodputMbps / r.net.BottleneckMbps * 100 }, nil},
+		{"sender SRTT mean", "ms", false, func(r run) float64 { return r.send.SRTTMeanMs }, nil},
+		{"sender SRTT p95", "ms", false, func(r run) float64 { return r.send.SRTTP95Ms }, nil},
 	}
 	smallMetrics = []metric{
-		{"latency p50", "ms", false, func(r run) float64 { return r.recv.LatP50Ms }},
-		{"latency p90", "ms", false, func(r run) float64 { return r.recv.LatP90Ms }},
-		{"latency p99", "ms", false, func(r run) float64 { return r.recv.LatP99Ms }},
-		{"sender pkts/msg", "", false, func(r run) float64 { return r.send.Wire.PacketsOut / r.recv.Messages }},
-		{"SACKs/msg", "", false, func(r run) float64 { return r.recv.Wire.SACKsOut / r.recv.Messages }},
-		{"CPU (both)", "ms", false, func(r run) float64 { return (r.send.CPUSeconds + r.recv.CPUSeconds) * 1e3 }},
-		{"allocs (both)", "/msg", false, func(r run) float64 { return (r.send.Mallocs + r.recv.Mallocs) / r.recv.Messages }},
+		{"latency p50", "ms", false, func(r run) float64 { return r.recv.LatP50Ms }, nil},
+		{"latency p90", "ms", false, func(r run) float64 { return r.recv.LatP90Ms }, nil},
+		{"latency p99", "ms", false, func(r run) float64 { return r.recv.LatP99Ms }, nil},
+		{"sender pkts/msg", "", false, func(r run) float64 { return r.send.Wire.PacketsOut / r.recv.Messages }, nil},
+		{"SACKs/msg", "", false, func(r run) float64 { return r.recv.Wire.SACKsOut / r.recv.Messages }, nil},
+		{"CPU (both)", "ms", false, func(r run) float64 { return (r.send.CPUSeconds + r.recv.CPUSeconds) * 1e3 }, nil},
+		{"allocs (both)", "/msg", false, func(r run) float64 { return (r.send.Mallocs + r.recv.Mallocs) / r.recv.Messages }, nil},
 	}
 )
 
@@ -200,7 +206,11 @@ func scenarioTable(dir, name string) (string, []map[string]any, error) { //nolin
 	var summary []map[string]any
 	for _, m := range metrics {
 		a, b := values(base, m), values(head, m)
-		ma, mb := median(a), median(b)
+		agg := m.agg
+		if agg == nil {
+			agg = median
+		}
+		ma, mb := agg(a), agg(b)
 		p := mannWhitneyP(a, b)
 		delta := "~"
 		var d float64
@@ -266,6 +276,15 @@ func median(v []float64) float64 {
 	return (s[n/2-1] + s[n/2]) / 2
 }
 
+func mean(v []float64) float64 {
+	var sum float64
+	for _, x := range v {
+		sum += x
+	}
+
+	return sum / float64(len(v))
+}
+
 func cv(v []float64) float64 {
 	var mean float64
 	for _, x := range v {
@@ -283,38 +302,49 @@ func cv(v []float64) float64 {
 	return math.Sqrt(ss/float64(len(v)-1)) / math.Abs(mean)
 }
 
-// mannWhitneyP returns the exact two-sided p-value of the rank-sum test by
-// enumerating every assignment of the pooled midranks to group a. Ties are
-// handled exactly. Fine for n+m <= ~24.
+// mannWhitneyP returns the exact two-sided p-value of the rank-sum test
+// conditional on the observed ties: the null distribution of group a's rank sum
+// over all C(n+m, n) splits of the pooled midranks, counted by dynamic
+// programming over doubled (integer) midranks. Works for N=20+ per side.
+// For 0/1 data this is Fisher's exact test.
 func mannWhitneyP(a, b []float64) float64 {
 	n, m := len(a), len(b)
 	pooled := make([]float64, 0, n+m)
 	pooled = append(pooled, a...)
 	pooled = append(pooled, b...)
 	ranks := midranks(pooled)
-	var obs float64
-	for i := 0; i < n; i++ {
-		obs += ranks[i]
+	r2 := make([]int, len(ranks)) // 2*midrank is always an integer
+	maxSum := 0
+	obs := 0
+	for i, r := range ranks {
+		r2[i] = int(math.Round(2 * r))
+		maxSum += r2[i]
+		if i < n {
+			obs += r2[i]
+		}
 	}
-	expect := float64(n) * float64(n+m+1) / 2
-	dev := math.Abs(obs-expect) - 1e-9
-
-	var total, extreme float64
-	var rec func(start, picked int, sum float64)
-	rec = func(start, picked int, sum float64) {
-		if picked == n {
-			total++
-			if math.Abs(sum-expect) >= dev {
-				extreme++
+	// ways[k][s]: number of k-subsets with doubled rank sum s.
+	ways := make([][]float64, n+1)
+	for k := range ways {
+		ways[k] = make([]float64, maxSum+1)
+	}
+	ways[0][0] = 1
+	for _, r := range r2 {
+		for k := n; k >= 1; k-- {
+			for s := maxSum; s >= r; s-- {
+				ways[k][s] += ways[k-1][s-r]
 			}
-
-			return
-		}
-		for i := start; i <= len(ranks)-(n-picked); i++ {
-			rec(i+1, picked+1, sum+ranks[i])
 		}
 	}
-	rec(0, 0, 0)
+	expect2 := float64(n * (n + m + 1)) // 2 × expected rank sum
+	dev := math.Abs(float64(obs)-expect2) - 1e-9
+	var total, extreme float64
+	for s, w := range ways[n] {
+		total += w
+		if math.Abs(float64(s)-expect2) >= dev {
+			extreme += w
+		}
+	}
 
 	return extreme / total
 }

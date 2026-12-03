@@ -17,6 +17,9 @@ on:
       runs:
         description: runs per side per scenario
         default: '5'
+      filter:
+        description: scenario regex (e.g. bw10 to run only bw10-q1bdp-bulk)
+        default: '.'
 
 permissions:
   contents: read
@@ -29,9 +32,10 @@ concurrency:
 jobs:
   bench:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 120 || 30 }}
     env:
       N: ${{ inputs.runs || '5' }}
+      FILTER: ${{ inputs.filter || '.' }}
       BASE_REF: ${{ github.event.pull_request.base.sha || inputs.base }}
     steps:
       - uses: actions/checkout@v4
@@ -71,14 +75,14 @@ jobs:
         run: |
           start=$(date +%s)
           sudo bench/run.sh "$RUNNER_TEMP/bin/sctpbench-base" "$RUNNER_TEMP/bin/sctpbench-head" \
-            "$RUNNER_TEMP/results" "$N"
+            "$RUNNER_TEMP/results" "$N" "$FILTER"
           echo "RUN_SECONDS=$(( $(date +%s) - start ))" >> "$GITHUB_ENV"
 
       - name: Report
         if: ${{ !cancelled() }}  # a cancelled run must not overwrite the PR comment with partial results
         run: |
           sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/results" || true
-          meta="base \`$BASE_SHA\` vs head \`$HEAD_SHA\` · N=$N per side · netem on \`$(uname -r)\` · \
+          meta="base \`$BASE_SHA\` vs head \`$HEAD_SHA\` · N=$N per side · scenarios \`$FILTER\` · netem on \`$(uname -r)\` · \
           bench time ${RUN_SECONDS:-?}s · [run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
           {
             echo "<!-- sctp-bench -->"
