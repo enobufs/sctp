@@ -86,7 +86,8 @@ jobs:
           bench time ${RUN_SECONDS:-?}s · [run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
           {
             echo "<!-- sctp-bench -->"
-            "$RUNNER_TEMP/bin/report" -dir "$RUNNER_TEMP/results" -meta "$meta" -json "$RUNNER_TEMP/summary.json"
+            "$RUNNER_TEMP/bin/report" -dir "$RUNNER_TEMP/results" -meta "$meta" -json "$RUNNER_TEMP/summary.json" \
+              -docs "${{ github.server_url }}/${{ github.repository }}/blob/${{ github.event.pull_request.head.sha || github.sha }}/bench/README.md"
           } > "$RUNNER_TEMP/report.md"
           cat "$RUNNER_TEMP/report.md" >> "$GITHUB_STEP_SUMMARY"
 

@@ -14,15 +14,16 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 PORT=5000
 PROFILE_RUNS=${PROFILE_RUNS:-1} # write pprof files for the first N runs per side
 
-# name | netem profile | workload flags
+# name | netem profile | workload flags | one-line description (shown in the report; no '|')
 # Lossy bulk is 4MB: pion needs ~20-100s for 20MB at 50ms RTT + 1-2% loss (sctp#218).
+# Keep descriptions in sync with the per-scenario sections in README.md.
 SCENARIOS=(
-  "clean-bulk|clean|-workload bulk -size 20MB"
-  "rtt50-bulk|rtt50|-workload bulk -size 20MB"
-  "rtt50-loss1-bulk|rtt50-loss1|-workload bulk -size 4MB"
-  "burst-bulk|burst2|-workload bulk -size 2MB"
-  "bw10-q1bdp-bulk|bw10-q1bdp|-workload bulk -size 10MB"
-  "rtt50-small|rtt50|-workload small -msgsize 100 -rate 500 -duration 10s"
+  "clean-bulk|clean|-workload bulk -size 20MB|20 MB transfer, no delay or loss. Measures per-byte cost: CPU, allocations, packets."
+  "rtt50-bulk|rtt50|-workload bulk -size 20MB|20 MB over a 50 ms RTT, no loss. Window-limited: tests rwnd, cwnd growth and flow control."
+  "rtt50-loss1-bulk|rtt50-loss1|-workload bulk -size 4MB|4 MB over a 50 ms RTT with 1% random loss each way. Tests loss recovery. Wall-clock is noisy."
+  "burst-bulk|burst2|-workload bulk -size 2MB|2 MB over a 50 ms RTT with bursty (~2%) loss each way. Tests recovery from loss bursts. Very noisy."
+  "bw10-q1bdp-bulk|bw10-q1bdp|-workload bulk -size 10MB|10 MB through a 10 Mbit/s bottleneck with a small tail-drop queue, 50 ms RTT. Tests congestion control."
+  "rtt50-small|rtt50|-workload small -msgsize 100 -rate 500 -duration 10s|100-byte messages at 500/s for 10 s over a 50 ms RTT. Tests per-message latency and overhead."
 )
 
 one_run() { # rev bin dir i flags...
@@ -46,9 +47,10 @@ one_run() { # rev bin dir i flags...
 }
 
 for sc in "${SCENARIOS[@]}"; do
-  IFS='|' read -r name prof flags <<<"$sc"
+  IFS='|' read -r name prof flags desc <<<"$sc"
   [[ "$name" =~ $FILTER ]] || continue
   dir="$OUT/$name"; mkdir -p "$dir"
+  echo "$desc" > "$dir/about.txt"
   "$HERE/netns.sh" profile "$prof"
   BOTTLENECK=$("$HERE/netns.sh" bottleneck "$prof")
   start=$(date +%s)

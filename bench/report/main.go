@@ -114,6 +114,7 @@ func main() {
 	title := flag.String("title", "SCTP benchmark: base vs head", "report heading")
 	meta := flag.String("meta", "", "extra Markdown line under the heading (refs, N, runtime)")
 	jsonOut := flag.String("json", "", "also write per-metric summary JSON here")
+	docs := flag.String("docs", "", "URL of bench/README.md; adds per-scenario and metric links")
 	flag.Parse()
 
 	scenarios, err := os.ReadDir(*dir)
@@ -126,16 +127,20 @@ func main() {
 		fmt.Fprintf(&sb, "%s\n\n", *meta)
 	}
 	fmt.Fprintf(&sb, "Median of N runs per side. Δ is shown when an exact Mann-Whitney U test gives p < %.2f, "+
-		"and |Δ| ≥ %.0f%%, otherwise `~`. 🟢 better, 🔴 worse. CV = coefficient of variation (noise). Report only, not a gate.\n\n", alpha, minDelta)
+		"and |Δ| ≥ %.0f%%, otherwise `~`. 🟢 better, 🔴 worse. CV = coefficient of variation (noise). Report only, not a gate.", alpha, minDelta)
+	if *docs != "" {
+		fmt.Fprintf(&sb, " [Metric definitions](%s#metrics) · [How to read p and Δ](%s#reading-the-report-statistics)", *docs, *docs)
+	}
+	sb.WriteString("\n\n")
 
 	var summary []map[string]any
 	for _, sc := range scenarios {
 		if !sc.IsDir() {
 			continue
 		}
-		rows, s, rerr := scenarioTable(filepath.Join(*dir, sc.Name()), sc.Name())
+		rows, s, rerr := scenarioTable(filepath.Join(*dir, sc.Name()), sc.Name(), *docs)
 		if rerr != nil {
-			fmt.Fprintf(&sb, "### %s\n\n⚠️ %v\n\n", sc.Name(), rerr)
+			fmt.Fprintf(&sb, "### %s\n\n%s⚠️ %v\n\n", sc.Name(), about(filepath.Join(*dir, sc.Name()), sc.Name(), *docs), rerr)
 
 			continue
 		}
@@ -186,7 +191,25 @@ func loadRuns(dir, rev string) (runs []run, failures []string) {
 	return runs, failures
 }
 
-func scenarioTable(dir, name string) (string, []map[string]any, error) { //nolint:cyclop
+// about returns the scenario's one-line description (written by run.sh) and a
+// link to its README section, as a Markdown paragraph, or "" if neither exists.
+func about(dir, name, docs string) string {
+	b, _ := os.ReadFile(filepath.Join(dir, "about.txt")) //nolint:gosec // results dir is ours
+	line := strings.TrimSpace(string(b))
+	if docs != "" {
+		if line != "" {
+			line += " "
+		}
+		line += fmt.Sprintf("[What does it do? ⓘ](%s#%s)", docs, name)
+	}
+	if line == "" {
+		return ""
+	}
+
+	return line + "\n\n"
+}
+
+func scenarioTable(dir, name, docs string) (string, []map[string]any, error) { //nolint:cyclop
 	base, bf := loadRuns(dir, "base")
 	head, hf := loadRuns(dir, "head")
 	if len(base) == 0 || len(head) == 0 {
@@ -202,6 +225,7 @@ func scenarioTable(dir, name string) (string, []map[string]any, error) { //nolin
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "### %s  (N base=%d, head=%d)\n\n", name, len(base), len(head))
+	sb.WriteString(about(dir, name, docs))
 	sb.WriteString("| metric | base | head | Δ | p | CV base | CV head |\n|---|---:|---:|---:|---:|---:|---:|\n")
 	var summary []map[string]any
 	for _, m := range metrics {

@@ -32,15 +32,66 @@ between the two binaries is pion/sctp.
 Bulk messages are 16 KiB, reliable and ordered. The sender keeps at most 1 MiB buffered
 (DataChannel-style `bufferedAmount` backpressure).
 
-**bw10-q1bdp-bulk** tests congestion control against a real bottleneck:
+The report links each scenario heading to its section below. The one-line descriptions in the
+report come from `run.sh`, so keep the two in sync.
+
+### clean-bulk
+
+20 MB, reliable and ordered, over a veth pair with no delay, loss or rate limit. The link is never the
+limit, so throughput depends on how fast pion processes packets.
+- **Stresses:** the per-byte cost of the stack: packet marshal/unmarshal, payload queues, SACK processing, locks.
+- **Read:** CPU ms/MB, allocs/MB, sender pkts/MB, SACKs/MB. Goodput tracks CPU (~1–2 Gbps).
+- **Noise:** low (CV ≤ 4%). Allocations and packet counts are nearly deterministic.
+
+### rtt50-bulk
+
+20 MB with 25 ms delay each way (50 ms RTT) and no loss. Throughput is capped by the window:
+min(rwnd, cwnd) / RTT. With pion's 1 MiB receive buffer that's ~80–90 Mbps.
+- **Stresses:** receive window and flow control, slow start, cwnd growth, buffer sizes. A smaller buffer
+  or a window bug shows up here first. It's the scenario that caught the 128 KB rwnd demo regression (−78%).
+- **Read:** goodput / completion.
+- **Noise:** low (CV ~2%).
+
+### rtt50-loss1-bulk
+
+4 MB at 50 ms RTT with 1% random loss on each direction, so DATA and SACKs are both lost.
+- **Stresses:** loss recovery: fast retransmit, RACK, T3 timeouts, and the cwnd reductions that follow.
+  pion is known to be slow here (sctp#218).
+- **Read:** timeouts, retransmitted chunks, rtx − drops (spurious retransmissions). Wall-clock for big effects only.
+- **Noise:** high (wall-clock CV 14–22%). The loss pattern isn't seeded, so each run loses different packets.
+
+### burst-bulk
+
+2 MB at 50 ms RTT with Gilbert-Elliott loss on each direction. Losses come in bursts (~2% overall),
+like Wi-Fi or a congested link, rather than independently.
+- **Stresses:** recovering several losses in one window, lost retransmissions, T3 backoff.
+- **Read:** timeouts, retransmitted chunks. Treat wall-clock as information only.
+- **Noise:** very high (wall-clock CV 65–85%). A few runs stall for seconds, and N=5 can't separate that from a change.
+
+### bw10-q1bdp-bulk
+
+10 MB through a real bottleneck, to test congestion control:
 - The data path is rate-limited by `tbf` to 10 Mbit/s. Its FIFO holds 62.5 KB, one bandwidth-delay
   product (BDP), about 42 full packets. Once the FIFO is full, arriving packets are dropped (tail drop).
 - The whole 50 ms RTT sits on the return path, so the delay line is never part of the bottleneck queue.
 - A good loss-based CC keeps utilization high and causes few drops, with no timeouts. Queueing delay
   shows up as SRTT above 50 ms. The 1-BDP queue can add at most 50 ms.
+- **Read:** link utilization, timeouts, data-path drops, SRTT. Utilization is multi-modal: runs with a
+  T3 timeout after the slow-start overshoot land at ~81%. Check the timeouts row first when utilization moves.
+  Higher SRTT with fewer timeouts is expected: a timeout drains the queue.
+- **Noise:** moderate (utilization CV ~3–4%, drops ~1%).
 - Caveat: the tbf queue sits on the sender namespace's own veth. For UDP this behaves like a remote
   router queue: there's no TCP Small Queues, and local drops aren't reported to the socket. A third
   "router" namespace would be cleaner.
+
+### rtt50-small
+
+100-byte messages at 500 per second for 10 s, over a 50 ms RTT with no loss, like a chat or game
+data channel. The sender never fills the window.
+- **Stresses:** per-message latency, delayed ACK, SACK and packet bundling, per-message CPU and allocations.
+- **Read:** latency p50/p90/p99 (one-way, sender stamp → receiver `Read`; the baseline is 25 ms),
+  sender pkts/msg, SACKs/msg, allocs/msg.
+- **Noise:** latency is nearly deterministic at this load. CPU CV is ~3–6%.
 
 ## Metrics
 
