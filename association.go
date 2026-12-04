@@ -77,7 +77,7 @@ var (
 const (
 	receiveMTU            uint32 = 8192 // MTU for inbound packet (from DTLS)
 	initialMTU            uint32 = 1191 // initial MTU for outgoing packets (to DTLS)
-	initialRecvBufSize    uint32 = 1024 * 1024
+	initialRecvBufSize    uint32 = 128 * 1024
 	commonHeaderSize      uint32 = packetHeaderSize
 	dataChunkHeaderSize   uint32 = chunkHeaderSize + payloadDataHeaderSize
 	iDataChunkHeaderSize  uint32 = chunkHeaderSize + iDataHeaderSize
