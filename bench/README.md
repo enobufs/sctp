@@ -14,6 +14,8 @@ The job only reports. It never fails on a regression.
 - `netns.sh`: sets up `ns-a ⇄ ns-b` (MTU 1500, offloads off) and applies the named netem profiles.
 - `run.sh`: runs the scenarios × N in ABBA order.
 
+Why it's built this way, its known limitations and what's planned are in [DESIGN.md](DESIGN.md).
+
 This is a separate Go module (`replace github.com/pion/sctp => ../`), so the root module's lint and
 tests ignore it. CI copies the head's `bench/` into the base worktree, so the only difference
 between the two binaries is pion/sctp.
@@ -172,38 +174,12 @@ different loss pattern. With pion's loss recovery, a few runs stall for tens of 
 helps only slowly. A fixed loss pattern, or counters such as the timeouts row, retransmissions and stall time,
 would be better signals.
 
-## CI budget: why N = 5
+## Re-run one scenario in CI
 
-Measured on ubuntu-latest (2026-12-01): the job takes 6.6–11.7 min at N = 5, including ~50 s for build and setup.
-burst-bulk alone takes 147–386 s, which is 40–60% of the time, and gives the weakest signal.
+When one scenario is borderline, re-run only that scenario with a larger N: Actions → Bench →
+Run workflow, on the PR branch, with `filter` set to a scenario regex (e.g. `bw10`) and `runs` to `20`.
+That takes about 7 min for bw10. Dispatch runs get a 120 min timeout and report to the step summary, not the
+PR comment. Set `base` to compare against another ref, e.g. an older release tag.
 
-GitHub's limits are not the constraint ([limits](https://docs.github.com/en/actions/reference/limits),
-[billing](https://docs.github.com/en/billing/managing-billing-for-your-products/managing-billing-for-github-actions/about-billing-for-github-actions)):
-
-- 6 h max per job, 35 days per workflow run, at most 256 matrix jobs per run
-- standard GitHub-hosted runners are free for public repositories
-- concurrency is per account plan: 20 jobs on Free, 60 on Team, 500 on Enterprise. Jobs above that queue.
-
-The real constraints are **review latency**: a reviewer should get the table in about 10–15 min. Another is
-**runner variance**: clean veth throughput differed up to 2× between jobs (0.85–2.0 Gbps), which is
-why base and head must stay in the same job.
-
-**Scaling options**, in order of value per minute:
-
-1. **Per-scenario N.** The quiet scenarios are cheap: clean, rtt50-bulk and small take about 2.5 min at N = 5.
-   N = 10 there lowers the p floor from 0.008 to about 0.00001 (2 / C(20,10)). The detectable shift
-   shrinks by about √2, which means ~1.4× more sensitive. More importantly, p-values become fine-grained
-   enough for a multiple-comparison correction such as Holm.
-2. **A matrix with one job per scenario.** Each job still runs base and head interleaved on its own VM,
-   so comparisons stay valid. Wall time becomes the slowest scenario instead of the sum. It's free on a
-   public repo, but it uses about 5 concurrent jobs per PR.
-3. **Targeted re-runs.** When one scenario is borderline, re-run only that scenario with a larger N:
-   Actions → Bench → Run workflow, on the PR branch, with `filter` set to e.g. `bw10` and `runs` to `20`.
-   That's about 6 min for bw10. Dispatch runs get a 120 min timeout and report to the step summary,
-   not the PR comment.
-4. **Fix lossy scenarios at the source.** Use seeded netem (iproute2 ≥ 6.x), or a fixed-seed vnet
-   scenario, or count-based metrics. Adding runs is the last resort.
-
-Planned report changes: a Hodges-Lehmann confidence interval for the shift next to Δ, so an
-inconclusive result reads as "−20% [−70, +40]". Also one primary metric per scenario for decisions,
-with the rest shown as information.
+Why N = 5 by default, what GitHub's limits are, and how to scale: see
+[DESIGN.md, D8](DESIGN.md#d8-ci-budget-why-n--5).
