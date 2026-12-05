@@ -37,7 +37,7 @@ PR opened/updated
        ├─ checkout head (merge commit) + git worktree for base
        ├─ copy head's bench/ into the base worktree         (D3)
        ├─ build sctpbench-base, sctpbench-head, report
-       ├─ netns.sh up: ns-a ⇄ ns-r (bridge) ⇄ ns-b         (D2)
+       ├─ netns.sh up: ns-a ⇄ ns-r (router) ⇄ ns-b         (D2)
        ├─ run.sh: for each scenario
        │    netns.sh profile <p>  (tc qdiscs per direction)
        │    N × ABBA:  receiver in ns-b, sender in ns-a      (D4)
@@ -53,7 +53,7 @@ Components:
 | `sctpbench/` | one peer (`-role send|recv`). pion/sctp over a connected UDP socket. Writes one JSON per run. |
 | `sctpbench/transport.go` | `benchConn`: the workloads run over this; `tsctp.go`, `ttcp_linux.go`, `tquic.go` implement it (D11). |
 | `sctpbench/wire.go` | `countingConn`: parses SCTP chunks at the `net.Conn` boundary (D5). |
-| `netns.sh` | namespaces, bridge, qdisc profiles, tc drop counters. |
+| `netns.sh` | namespaces, routing, qdisc profiles, tc drop counters. |
 | `run.sh` | scenario table (name, profile, workload, description), ABBA loop, per-run net JSON. |
 | `ref.sh` | reference scenarios per transport and fairness pairs (D11); run by `reference.yml`. |
 | `report/` | aggregates JSON into Markdown and summary JSON; `-ref` for the transport comparison. |
@@ -73,7 +73,7 @@ Each decision lists what was chosen, why, and what was rejected.
 
 ### D2. tc/netem in Linux network namespaces
 
-- **Chosen:** two endpoint namespaces joined through a bridge in a third "router" namespace (veth
+- **Chosen:** two endpoint namespaces joined through a third namespace that IP-routes between them (veth
   MTU 1500; GSO/GRO/TSO and UDP segmentation off, and `netns.sh up` fails if they can't be turned off).
   The qdiscs sit on the router's two ports, so each direction is shaped independently and no queue
   is on an endpoint. The bottleneck uses `tbf` with an explicit tail-drop limit. The whole RTT sits
@@ -81,10 +81,16 @@ Each decision lists what was chosen, why, and what was rejected.
   needed.
 - **Why:** it's the kernel's real queueing and timing, standard, and available on GitHub-hosted runners
   with passwordless sudo. It hosts kernel TCP and quic-go unchanged (D11), and later Chrome.
-- **Why a router namespace:** the first version put the qdiscs on the sender's own veth. That's fine
-  for UDP, but kernel TCP sees its own device queue: TCP Small Queues and local backpressure throttle
-  it before the tbf queue overflows, so TCP showed zero retransmissions through a 1-BDP bottleneck.
-  No real bottleneck behaves like that.
+- **Why a routing namespace:** a packet keeps a reference to its sending socket across veth, and
+  TCP Small Queues (TSQ) limits how many of a socket's packets may sit in queues on the same host
+  (about 1 ms of data, at least 2 packets). The first version put the qdiscs on the sender's own veth;
+  a second version bridged them in a middle namespace. Both let TSQ see the bottleneck queue, so
+  kernel TCP kept ~2 packets in it. On the CI kernel that gave zero loss and a frozen cwnd through
+  the 1-BDP bottleneck, identical results for Reno, CUBIC and BBR, an exact 50/50 split between two
+  CUBIC flows, and TCP held to ~2 Mbit/s against SCTP. No real bottleneck behaves like that. IP input
+  (`ip_rcv_core`) orphans the packet, so a routing hop makes the queue look remote, as it is in a real
+  network. (Docker Desktop's kernel didn't show the effect with the bridge, which is why it was first
+  caught in CI.) Routes are /32 with static neighbours, so both hosts keep their 10.99.0.x addresses.
 - **Why offloads must be off:** with TSO/GSO, kernel TCP and quic-go (UDP GSO) send 64 KB
   super-packets that netem drops, delays and queues as one unit. A local run without `ethtool`
   showed QUIC with 1 drop in ~3600 packets at "1% loss" and TCP at 29 Gbit/s.

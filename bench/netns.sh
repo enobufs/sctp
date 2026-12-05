@@ -2,17 +2,19 @@
 # SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 # SPDX-License-Identifier: MIT
 #
-# Two endpoint namespaces joined through a bridge in a "router" namespace,
-# impaired with tc/netem/tbf on the router's ports.
+# Two endpoint namespaces joined through an IP router namespace, impaired with
+# tc/netem/tbf on the router's egress ports.
 #
-#   ns-a (10.99.0.1) veth-a <--> veth-ra [br0 in ns-r] veth-rb <--> veth-b (10.99.0.2) ns-b
+#   ns-a (10.99.0.1) veth-a <--> veth-ra [ns-r, ip_forward] veth-rb <--> veth-b (10.99.0.2) ns-b
 #
 # The data path (a -> b) is shaped on veth-rb's egress, the return path on
-# veth-ra's egress. Keeping the queues off the endpoints matters for kernel TCP:
-# a qdisc on the sender's own device pushes back on the socket (TCP Small Queues)
-# instead of dropping, which no real bottleneck does. Requires root on Linux.
+# veth-ra's egress. The router must route, not bridge: a packet keeps its sending
+# socket across veth, and only IP input (ip_rcv_core) orphans it. Otherwise kernel
+# TCP counts packets sitting in the bottleneck queue against TCP Small Queues and
+# keeps just ~2 of them there, never filling the queue: zero loss, frozen cwnd.
+# /32 routes and static neighbours keep both hosts on 10.99.0.x. Requires root.
 #
-#   netns.sh up                 create namespaces and veth
+#   netns.sh up                 create namespaces, veths and routes
 #   netns.sh profile <name>     apply a named netem profile to both directions
 #   netns.sh show               print qdiscs
 #   netns.sh drops              packets dropped on the data path so far
@@ -81,16 +83,30 @@ up() {
   ip netns add "$NS_A"
   ip netns add "$NS_B"
   ip netns add "$NS_R"
-  ip -n "$NS_R" link add br0 type bridge
-  for side in "$NS_A $IF_A $RIF_A $IP_A" "$NS_B $IF_B $RIF_B $IP_B"; do
-    read -r ns ifc rif ip <<<"$side"
+  for side in "$NS_A $IF_A $RIF_A" "$NS_B $IF_B $RIF_B"; do
+    read -r ns ifc rif <<<"$side"
     ip link add "$ifc" netns "$ns" type veth peer name "$rif" netns "$NS_R"
-    ip -n "$ns" addr add "$ip/24" dev "$ifc"
     ip -n "$ns" link set "$ifc" mtu 1500 up
     ip -n "$ns" link set lo up
-    ip -n "$NS_R" link set "$rif" mtu 1500 master br0 up
+    ip -n "$NS_R" link set "$rif" mtu 1500 up
   done
-  ip -n "$NS_R" link set br0 up
+  mac() { ip -n "$1" -o link show "$2" | sed -E 's/.*link\/ether ([0-9a-f:]+).*/\1/'; }
+  # Endpoints: own /32, the peer via the router's port (static neighbour, no ARP).
+  for side in "$NS_A $IF_A $IP_A $IP_B $RIF_A" "$NS_B $IF_B $IP_B $IP_A $RIF_B"; do
+    read -r ns ifc ip peer rif <<<"$side"
+    ip -n "$ns" addr add "$ip/32" dev "$ifc"
+    ip -n "$ns" route add "$peer/32" dev "$ifc"
+    ip -n "$ns" neigh add "$peer" lladdr "$(mac "$NS_R" "$rif")" dev "$ifc" nud permanent
+  done
+  # Router: forward between the ports, no redirects, no reverse-path filtering.
+  ip netns exec "$NS_R" sysctl -qw net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 \
+    net.ipv4.conf.default.rp_filter=0 net.ipv4.conf.all.send_redirects=0
+  for side in "$RIF_A $IP_A $NS_A $IF_A" "$RIF_B $IP_B $NS_B $IF_B"; do
+    read -r rif ip ns ifc <<<"$side"
+    ip netns exec "$NS_R" sysctl -qw "net.ipv4.conf.$rif.rp_filter=0"
+    ip -n "$NS_R" route add "$ip/32" dev "$rif"
+    ip -n "$NS_R" neigh add "$ip" lladdr "$(mac "$ns" "$ifc")" dev "$rif" nud permanent
+  done
   # Offloads must be off: with TSO/GSO, kernel TCP and quic-go (UDP GSO) hand the
   # path 64 KB super-packets that netem drops, delays and queues as one unit, so
   # "1% loss" would hit them ~40x less often than per-packet SCTP.
@@ -116,7 +132,7 @@ up() {
     ip netns exec "$ns" sysctl -qw net.core.rmem_max=8388608 net.core.wmem_max=8388608 2>/dev/null || true
   done
   ip netns exec "$NS_A" ping -c1 -W2 "$IP_B" >/dev/null
-  echo "netns up: $NS_A($IP_A) <-> $NS_R(br0) <-> $NS_B($IP_B)"
+  echo "netns up: $NS_A($IP_A) <-> $NS_R(router) <-> $NS_B($IP_B)"
 }
 
 # Total packets dropped by the qdisc(s) on the data path (router egress towards ns-b).
@@ -156,5 +172,5 @@ case "$cmd" in
   profile) profile "$1" ;;
   bottleneck) bottleneck_mbps "$1" ;;
   sockdrops) sockdrops "${1:-$NS_B}" ;;
-  *) sed -n '2,21p' "$0"; exit 2 ;;
+  *) sed -n '2,23p' "$0"; exit 2 ;;
 esac

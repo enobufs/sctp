@@ -60,6 +60,8 @@ jobs:
           uname -r; tc -V
           sudo bench/netns.sh up
           cat /proc/sys/net/ipv4/tcp_available_congestion_control
+          sysctl net.core.default_qdisc net.ipv4.tcp_limit_output_bytes || true
+          for ns in ns-a ns-r ns-b; do echo "== $ns"; sudo ip netns exec $ns tc qdisc show; done
 
       - name: Run
         run: |

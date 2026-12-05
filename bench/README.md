@@ -14,7 +14,7 @@ TCP and quic-go on the same paths: see [Reference: TCP and QUIC](#reference-tcp-
   boundary: packets, retransmitted TSNs, SACKs and FORWARD-TSNs. It can also write pprof profiles.
 - `report/`: aggregates the JSON into Markdown. It shows medians, and Δ only when an exact
   Mann-Whitney U test gives p < 0.05. CV shows the noise.
-- `netns.sh`: sets up `ns-a ⇄ ns-r (bridge) ⇄ ns-b` (MTU 1500, offloads off) and applies the named
+- `netns.sh`: sets up `ns-a ⇄ ns-r (router) ⇄ ns-b` (MTU 1500, offloads off) and applies the named
   netem/tbf profiles on the router's ports.
 - `run.sh`: runs the scenarios × N in ABBA order.
 - `ref.sh`: runs the reference scenarios per transport, and the two-flow fairness pairs.
