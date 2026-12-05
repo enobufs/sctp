@@ -37,6 +37,11 @@ qdisc_specs() {
     # bottleneck queue. BDP = 10 Mbit/s * 50 ms = 62500 B (~42 full packets).
     # tbf drops arriving packets once `limit` bytes are queued (tail drop).
     bw10-q1bdp)  echo "tbf rate 10mbit burst 5000 limit 62500|netem delay 50ms limit 100000" ;;
+    # Reordering without loss: +-2 ms uniform jitter on the data path. netem's
+    # time-ordered queue releases packets by their jittered send time, so
+    # neighbours swap by up to ~4 ms (dozens of packets at ~80 Mbps). A 3-SACK
+    # threshold sees that as loss; RACK's reordering window (>= minRTT/4) should not.
+    reorder)     echo "netem delay 25ms 2ms limit 100000|netem delay 25ms limit 100000" ;;
     *) echo "unknown profile: $1" >&2; return 1 ;;
   esac
 }
@@ -79,7 +84,13 @@ up() {
     if command -v ethtool >/dev/null; then
       ip netns exec "$ns" ethtool -K "$ifc" gro off gso off tso off >/dev/null 2>&1 || true
     fi
-    # Generous socket buffers so the kernel is not the limit.
+  done
+  # Generous socket buffers so the kernel is not the limit: sctpbench asks for 4 MiB.
+  # net.core.{r,w}mem_max is global on most kernels (the per-netns write fails
+  # silently), and the 212992 default caps the request, so the receiver's UDP socket
+  # overflows at tens of Mbit/s. Those drops are counted by sockdrops below.
+  sysctl -qw net.core.rmem_max=8388608 net.core.wmem_max=8388608 || true
+  for ns in "$NS_A" "$NS_B"; do
     ip netns exec "$ns" sysctl -qw net.core.rmem_max=8388608 net.core.wmem_max=8388608 2>/dev/null || true
   done
   ip netns exec "$NS_A" ping -c1 -W2 "$IP_B" >/dev/null
@@ -88,6 +99,12 @@ up() {
 
 # Total packets dropped by the qdisc(s) on the data path (ns-a egress).
 # Counts netem-injected loss as well as tail drops.
+# sockdrops <ns>: UDP datagrams the kernel dropped because the receiving socket's
+# buffer was full (Udp RcvbufErrors, per namespace). tc never sees these.
+sockdrops() {
+  ip netns exec "$1" awk '/^Udp:/ { if (hdr) { for (i = 2; i <= NF; i++) if (name[i] == "RcvbufErrors") print $i } else { hdr = 1; for (i = 2; i <= NF; i++) name[i] = $i } }' /proc/net/snmp
+}
+
 drops() {
   tc -s -n "$NS_A" qdisc show dev "$IF_A" | awk '/dropped/ {gsub(",", ""); for (i = 1; i <= NF; i++) if ($i == "(dropped") s += $(i + 1)} END {print s + 0}'
 }
@@ -109,5 +126,6 @@ case "$cmd" in
   up|down|show|drops) "$cmd" ;;
   profile) profile "$1" ;;
   bottleneck) bottleneck_mbps "$1" ;;
+  sockdrops) sockdrops "${1:-$NS_B}" ;;
   *) sed -n '2,16p' "$0"; exit 2 ;;
 esac

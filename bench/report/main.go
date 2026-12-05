@@ -28,6 +28,7 @@ type wire struct {
 	PacketsOut   float64 `json:"packets_out"`
 	RtxChunksOut float64 `json:"rtx_chunks_out"`
 	SACKsOut     float64 `json:"sacks_out"`
+	Injected     float64 `json:"injected_drops"`
 }
 
 type result struct {
@@ -46,11 +47,19 @@ type result struct {
 	SRTTMeanMs  float64 `json:"srtt_mean_ms"`
 	SRTTP95Ms   float64 `json:"srtt_p95_ms"`
 	Collapses   float64 `json:"cwnd_collapses"`
+	RtxP50Ms    float64 `json:"rtx_delay_p50_ms"`
+	RtxP90Ms    float64 `json:"rtx_delay_p90_ms"`
+	RtxMaxMs    float64 `json:"rtx_delay_max_ms"`
+	ReRtxMaxMs  float64 `json:"rertx_delay_max_ms"`
+	BurstP50Ms  float64 `json:"burst_p50_ms"`
+	BurstP90Ms  float64 `json:"burst_p90_ms"`
+	BurstMaxMs  float64 `json:"burst_max_ms"`
 	Wire        wire    `json:"wire"`
 }
 
 type netResult struct {
 	DataPathDrops  float64 `json:"data_path_drops"`
+	SocketDrops    float64 `json:"socket_drops"`
 	BottleneckMbps float64 `json:"bottleneck_mbps"`
 }
 
@@ -71,6 +80,10 @@ type metric struct {
 
 func mb(r run) float64 { return r.recv.Bytes / (1 << 20) }
 
+// drops is every data packet lost on the way: qdisc drops, sender-injected drops,
+// and datagrams dropped by a full UDP receive buffer at the receiver.
+func drops(r run) float64 { return r.net.DataPathDrops + r.send.Wire.Injected + r.net.SocketDrops }
+
 //nolint:gochecknoglobals
 var (
 	bulkMetrics = []metric{
@@ -79,9 +92,14 @@ var (
 		// T3-rtx timeouts, seen as cwnd collapsing to 1 MTU (sender, polled every 10 ms).
 		{"timeouts (mean/run)", "", false, func(r run) float64 { return r.send.Collapses }, mean},
 		{"retransmitted chunks", "", false, func(r run) float64 { return r.send.Wire.RtxChunksOut }, nil},
-		{"data-path drops", "pkts", false, func(r run) float64 { return r.net.DataPathDrops }, nil},
+		{"data-path drops", "pkts", false, drops, nil},
 		// > 0 means chunks were resent that the network never dropped (or a resend was lost again).
-		{"rtx − drops (≈ spurious)", "", false, func(r run) float64 { return r.send.Wire.RtxChunksOut - r.net.DataPathDrops }, nil},
+		{"rtx − drops (≈ spurious)", "", false, func(r run) float64 { return r.send.Wire.RtxChunksOut - drops(r) }, nil},
+		// Loss-detection delay: original send -> first retransmission of the same TSN.
+		{"rtx delay p50", "ms", false, func(r run) float64 { return r.send.RtxP50Ms }, nil},
+		{"rtx delay p90", "ms", false, func(r run) float64 { return r.send.RtxP90Ms }, nil},
+		// Lost retransmission: previous retransmission -> next one.
+		{"lost-rtx delay max", "ms", false, func(r run) float64 { return r.send.ReRtxMaxMs }, nil},
 		{"sender pkts/MB", "", false, func(r run) float64 { return r.send.Wire.PacketsOut / mb(r) }, nil},
 		{"SACKs/MB", "", false, func(r run) float64 { return r.recv.Wire.SACKsOut / mb(r) }, nil},
 		{"CPU (both)", "ms/MB", false, func(r run) float64 { return (r.send.CPUSeconds + r.recv.CPUSeconds) * 1e3 / mb(r) }, nil},
@@ -92,6 +110,21 @@ var (
 		{"link utilization", "%", true, func(r run) float64 { return r.recv.GoodputMbps / r.net.BottleneckMbps * 100 }, nil},
 		{"sender SRTT mean", "ms", false, func(r run) float64 { return r.send.SRTTMeanMs }, nil},
 		{"sender SRTT p95", "ms", false, func(r run) float64 { return r.send.SRTTP95Ms }, nil},
+	}
+	// Request/response bursts with injected tail/head drops (loss recovery).
+	burstMetrics = []metric{
+		{"burst time p50", "ms", false, func(r run) float64 { return r.send.BurstP50Ms }, nil},
+		{"burst time p90", "ms", false, func(r run) float64 { return r.send.BurstP90Ms }, nil},
+		{"burst time max", "ms", false, func(r run) float64 { return r.send.BurstMaxMs }, nil},
+		{"rtx delay p50", "ms", false, func(r run) float64 { return r.send.RtxP50Ms }, nil},
+		{"rtx delay max", "ms", false, func(r run) float64 { return r.send.RtxMaxMs }, nil},
+		{"lost-rtx delay max", "ms", false, func(r run) float64 { return r.send.ReRtxMaxMs }, nil},
+		{"timeouts (mean/run)", "", false, func(r run) float64 { return r.send.Collapses }, mean},
+		{"retransmitted chunks", "", false, func(r run) float64 { return r.send.Wire.RtxChunksOut }, nil},
+		{"rtx − drops (≈ spurious)", "", false, func(r run) float64 { return r.send.Wire.RtxChunksOut - drops(r) }, nil},
+		{"sender pkts/msg", "", false, func(r run) float64 { return r.send.Wire.PacketsOut / r.recv.Messages }, nil},
+		{"CPU (both)", "ms", false, func(r run) float64 { return (r.send.CPUSeconds + r.recv.CPUSeconds) * 1e3 }, nil},
+		{"allocs (both)", "/msg", false, func(r run) float64 { return (r.send.Mallocs + r.recv.Mallocs) / r.recv.Messages }, nil},
 	}
 	smallMetrics = []metric{
 		{"latency p50", "ms", false, func(r run) float64 { return r.recv.LatP50Ms }, nil},
@@ -219,6 +252,8 @@ func scenarioTable(dir, name, docs string) (string, []map[string]any, error) { /
 	switch {
 	case base[0].recv.Workload == "small":
 		metrics = smallMetrics
+	case base[0].recv.Workload == "burst":
+		metrics = burstMetrics
 	case base[0].net.BottleneckMbps > 0:
 		metrics = append(append([]metric{}, bottleneckMetrics...), bulkMetrics...)
 	}
@@ -228,8 +263,14 @@ func scenarioTable(dir, name, docs string) (string, []map[string]any, error) { /
 	sb.WriteString(about(dir, name, docs))
 	sb.WriteString("| metric | base | head | Δ | p | CV base | CV head |\n|---|---:|---:|---:|---:|---:|---:|\n")
 	var summary []map[string]any
+	var hidden []string
 	for _, m := range metrics {
 		a, b := values(base, m), values(head, m)
+		if allZero(a) && allZero(b) {
+			hidden = append(hidden, m.name)
+
+			continue
+		}
 		agg := m.agg
 		if agg == nil {
 			agg = median
@@ -258,6 +299,9 @@ func scenarioTable(dir, name, docs string) (string, []map[string]any, error) { /
 			"scenario": name, "metric": label, "base_median": ma, "head_median": mb,
 			"delta_pct": d, "p": p, "cv_base": cv(a), "cv_head": cv(b), "n_base": len(a), "n_head": len(b),
 		})
+	}
+	if len(hidden) > 0 {
+		fmt.Fprintf(&sb, "\nZero in every run (hidden): %s.\n", strings.Join(hidden, ", "))
 	}
 	if f := append(bf, hf...); len(f) > 0 {
 		fmt.Fprintf(&sb, "\n⚠️ %d failed run(s): %s\n", len(f), strings.Join(f, "; "))
@@ -298,6 +342,16 @@ func median(v []float64) float64 {
 	}
 
 	return (s[n/2-1] + s[n/2]) / 2
+}
+
+func allZero(v []float64) bool {
+	for _, x := range v {
+		if x != 0 {
+			return false
+		}
+	}
+
+	return true
 }
 
 func mean(v []float64) float64 {

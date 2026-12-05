@@ -30,6 +30,11 @@ between the two binaries is pion/sctp.
 | burst-bulk | netem delay 25ms, Gilbert-Elliott ~2% loss | same | 2 MB |
 | bw10-q1bdp-bulk | **tbf 10 Mbit/s, 62.5 KB tail-drop FIFO** (1 BDP) | netem delay 50ms | 10 MB |
 | rtt50-small | netem delay 25ms | netem delay 25ms | 100 B at 500 msg/s for 10 s |
+| tail-loss | netem delay 25ms + **injected**: last packet of each burst | netem delay 25ms | 20 bursts × 4 × 1000 B, request/response |
+| tail1-loss | netem delay 25ms + **injected**: every 2nd request | netem delay 25ms | 20 × 1 × 1000 B, request/response |
+| head-loss | netem delay 25ms + **injected**: first packet of each burst | netem delay 25ms | 20 bursts × 3 × 1000 B, request/response |
+| lost-rtx-bulk | netem delay 25ms + **injected**: 1% of packets, 30% of their first retransmissions | netem delay 25ms | 2 MB |
+| reorder-bulk | netem delay 25ms ± 2ms (reorders, no loss) | netem delay 25ms | 1 MB |
 
 Bulk messages are 16 KiB, reliable and ordered. The sender keeps at most 1 MiB buffered
 (DataChannel-style `bufferedAmount` backpressure).
@@ -95,6 +100,65 @@ data channel. The sender never fills the window.
   sender pkts/msg, SACKs/msg, allocs/msg.
 - **Noise:** latency is nearly deterministic at this load. CPU CV is ~3–6%.
 
+### Loss-recovery scenarios (RACK, TLP)
+
+These five scenarios target how fast pion detects and repairs a loss: RACK (time-based loss detection)
+and TLP (tail loss probes). Compare across versions, e.g. a release before RACK (`v1.8.41`) against
+main, using a [targeted re-run](#re-run-one-scenario-in-ci) with `base` set.
+
+Except reorder-bulk, losses are **injected by the sender** (`-drop`, see `sctpbench/wire.go`), not by
+netem. Decisions depend only on the chunk's TSN offset, the transmission number and a seed, so every run
+and every revision loses exactly the same chunks. That gives ground truth and near-zero noise.
+Burst messages are 1000 B, one DATA chunk per packet, so a TSN offset maps to a message.
+
+The burst workload is request/response. The sender writes K messages, then waits for the receiver's
+reply before the next burst. The sender is idle after each burst, so a lost last packet is a true tail
+loss: nothing follows it to trigger a SACK. Read **burst time** (first write → reply received; the
+baseline is one RTT, ~50 ms) and **rtx delay** (see Metrics).
+
+What the delay should look like:
+- SACK-driven recovery (fast retransmit, RACK) takes ~1 RTT plus RACK's reordering window.
+- TLP takes ~2·SRTT after the last SACK, +200 ms when one packet is in flight.
+- A T3 timeout takes at least 1 s (RTO minimum).
+
+### tail-loss
+
+20 bursts of 4 messages. The last packet of every burst is dropped once.
+- **Stresses:** TLP. Without it, every burst waits for T3 (≥ 1 s).
+- **Read:** burst time, rtx delay, timeouts.
+
+### tail1-loss
+
+20 single-message requests. Every second one is dropped once. Only every second one, because if every
+message were retransmitted, no RTT sample would ever be taken (Karn's rule), and the PTO would fall back to 1 s.
+- **Stresses:** TLP with one packet in flight, where the PTO adds a 200 ms worst-case delayed-ACK allowance.
+  This is the common DataChannel case: one message, then silence.
+- **Read:** burst time p90/max (the dropped half), rtx delay.
+
+### head-loss
+
+20 bursts of 3 messages. The first packet of every burst is dropped once, so only 2 packets follow it.
+- **Stresses:** RACK. Two later packets produce fewer than 3 SACK loss indications, so a 3-SACK rule never
+  fires and recovery falls to T3. RACK detects the loss once a later packet is acknowledged and the
+  reordering window has passed.
+- **Read:** rtx delay (~1 RTT with RACK), burst time, timeouts.
+
+### lost-rtx-bulk
+
+2 MB at 50 ms RTT. 1% of packets and 30% of their first retransmissions are dropped, so roughly 20
+losses and half a dozen lost retransmissions per run.
+- **Stresses:** detecting a lost retransmission. Without that, only T3 recovers it. That's what
+  pion/sctp#527 (open at the time of writing) targets.
+- **Read:** lost-rtx delay max, timeouts, completion.
+
+### reorder-bulk
+
+1 MB at 50 ms RTT, with ±2 ms uniform jitter on the data path and no loss. netem releases packets by
+their jittered time, so neighbours swap by up to ~4 ms.
+- **Stresses:** telling reordering from loss. A 3-SACK rule retransmits reordered packets and halves
+  cwnd for nothing. RACK's reordering window should absorb it.
+- **Read:** rtx − drops (every retransmission here is spurious; drops are 0), goodput.
+
 ## Metrics
 
 | metric | from | meaning |
@@ -103,9 +167,12 @@ data channel. The sender never fills the window.
 | goodput (Mbps) | receiver | payload bytes × 8 / completion. It's the same measurement as completion, so its p and CV are always identical. |
 | link utilization (%) | receiver | goodput / bottleneck rate (bottleneck scenarios only) |
 | sender SRTT mean / p95 (ms) | sender | `Association.SRTT()` sampled every 100 ms. The excess over the base RTT is queueing delay. |
-| timeouts (mean/run) | sender | T3-rtx timeouts per run. The sender polls `CWND()` every 10 ms and counts each time it enters the 1-MTU range (below 2 MTU). In pion only a T3 timeout sets cwnd that low; initial cwnd and the fast-recovery floor are both about 4 MTU. Back-to-back expiries without recovery count once. The mean, not the median, is shown, so "3 of 5 runs" reads as 0.6. |
+| rtx delay p50/p90/max (ms) | sender wire | For each retransmitted TSN: time from its original transmission to its first retransmission, i.e. how long the loss took to detect. ~1 RTT means SACK-driven (fast retransmit, RACK), ~2·SRTT a tail loss probe, ≥ 1 s a T3 timeout. |
+| lost-rtx delay max (ms) | sender wire | For TSNs retransmitted more than once: the longest gap between consecutive retransmissions, i.e. how long a lost retransmission took to detect. |
+| burst time p50/p90/max (ms) | sender | burst workload: first `Write` of a burst → the receiver's reply received |
+| timeouts (mean/run) | sender | T3-rtx timeouts per run. The sender polls `CWND()` every 10 ms and counts each time it enters the 1-MTU range (below 2 MTU). In pion only a T3 timeout sets cwnd that low; initial cwnd and the fast-recovery floor are both about 4 MTU. Back-to-back expiries without recovery count once. The mean, not the median, is shown, so "3 of 5 runs" reads as 0.6. In app-limited traffic (burst workload) cwnd may never regrow above 2 MTU, so repeated timeouts count once; use rtx delay there. |
 | retransmitted chunks | sender wire | DATA/I-DATA chunks sent with a TSN that was already sent |
-| data-path drops (pkts) | tc counters | Packets dropped by the qdisc on the data path during the run: netem loss and tail drops |
+| data-path drops (pkts) | tc counters + sender | Packets lost on the data path during the run: qdisc drops (netem loss, tail drops) plus packets discarded by `-drop` rules |
 | rtx − drops (≈ spurious) | both | More retransmissions than drops means chunks were resent that the network never lost. A resend that is lost again also counts, so read it as approximate. |
 | sender pkts/MB, SACKs/MB | wire | packets on the wire per MB of payload |
 | CPU (ms/MB), allocs (/MB) | both processes | `getrusage` user+sys and `runtime.MemStats.Mallocs`, summed over sender and receiver |
@@ -163,6 +230,8 @@ The assumptions are independent runs under identical conditions, which interleav
   | burst-bulk | 65–85% | effectively none |
 
   Allocations and packet counts are close to deterministic (CV < 1%), so even sub-1% changes show up.
+- *Hidden rows.* A metric that is zero in every run on both sides (e.g. retransmissions in clean-bulk) is
+  left out of the table and listed under it.
 - **`~` means "not shown", not "no effect".** The lossy scenarios can hide large real effects.
   In the no-op PR, burst-bulk medians for identical code were 0.72 vs 2.63 Mbps, and p was correctly ~0.1.
 - *Multiple comparisons.* A report has about 35 metric tests. If nothing changed and the metrics were

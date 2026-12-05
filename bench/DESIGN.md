@@ -18,7 +18,7 @@ Answer, on every PR, with numbers a reviewer can trust:
 Later goals (see [Roadmap](#roadmap)):
 
 3. How does pion/sctp compare to mature transports (TCP, QUIC) and to libwebrtc's dcsctp?
-4. Does loss recovery (RACK, TLP) behave as designed?
+4. Does loss recovery (RACK, TLP) behave as designed, and how does it change between versions? (D10)
 
 ## Non-goals (for now)
 
@@ -173,6 +173,41 @@ The real constraints are **review latency** (a reviewer should get the table in 
   The upstream version needs a split: the bench run uploads the report, and a separate `workflow_run`
   job posts it. `pull_request_target` would run untrusted code with a write token, so it's rejected.
 
+### D10. Loss-recovery tests: deterministic injection, per-TSN delays
+
+pion/sctp has implemented RACK (time-based loss detection) and TLP (tail loss probes) since #390 (v1.9.0).
+Neither can be turned off, and that's fine: the question is how loss recovery changes **between
+versions** (e.g. `v1.8.41` → main, or base → a PR), not on vs off.
+
+- **What they solve:**
+  - RACK declares a packet lost once a later-sent packet is acknowledged and a reordering window has
+    passed. It recovers lost retransmissions without T3, and losses with fewer than 3 packets after them.
+    It should also avoid spurious retransmits under reordering.
+  - TLP probes after PTO ≈ 2·SRTT (+200 ms with one packet in flight) when the *last* packets of a
+    burst are lost and nothing follows to trigger a SACK. Without it, recovery waits for the RTO,
+    at least 1 s. DataChannel traffic is mostly app-limited, so tail loss is the common case.
+- **Chosen metric: loss-detection delay per retransmitted TSN.** `countingConn` records each TSN's last
+  transmission time. At the first retransmission it logs the delay since the original
+  (`rtx delay`); at later ones, the delay since the previous retransmission (`lost-rtx delay`). The value
+  identifies the mechanism: ~1 RTT is SACK-driven, ~2·SRTT a probe, ≥ 1 s T3. The cwnd distribution was
+  rejected as the primary signal: cwnd also moves for congestion-control reasons, barely matters for
+  app-limited traffic, and a TLP recovery looks like a fast retransmit in cwnd.
+- **Chosen loss source: deterministic injection in the harness** (`-drop`). netem can't target "the last
+  packet of a burst" or "the retransmission of TSN x". Rules match on the TSN offset from the first DATA
+  chunk, the transmission number and a seed (splitmix64), never on timing, so every run and every
+  revision loses the same chunks. That gives exact ground truth and near-zero noise, so it's suitable
+  for PR CI.
+- **Burst workload** (request/response): the sender writes K messages and waits for the receiver's reply.
+  The sender is idle after each burst, so a lost last packet is a true tail loss. 1000 B messages keep one
+  DATA chunk per packet, so TSN offsets map to messages.
+- **Scenario pitfall:** dropping *every* message means no RTT sample is ever taken (Karn's rule), and
+  pion's PTO falls back to 1 s. tail1-loss drops every second request.
+- **Drop accounting:** "drops" = qdisc drops + injected drops + UDP receive-buffer overflows
+  (`RcvbufErrors` in the receiver namespace). The last one was found the hard way: with the default
+  `rmem_max` (212992) the bench's 4 MiB socket buffer request is silently capped, and the receiver drops
+  datagrams at tens of Mbit/s. That was the cause of Docker's low rtt50-bulk throughput. `netns.sh up`
+  raises `rmem_max` where the kernel allows it (CI VMs, not Docker).
+
 ## Limitations
 
 - **Unseeded netem loss.** Every run sees a different loss pattern, so lossy wall-clock CV is 14–85%.
@@ -184,43 +219,6 @@ The real constraints are **review latency** (a reviewer should get the table in 
 - **Local Docker numbers aren't comparable** to CI. They're fine for development, not for conclusions.
 
 ## Roadmap
-
-### Loss-recovery tests: RACK and TLP
-
-pion/sctp has implemented RACK (time-based loss detection) and TLP (tail loss probes) since #390 (v1.9.0).
-Neither can be turned off, and neither is directly visible in today's metrics.
-
-**What they solve:**
-- **RACK:** a packet is declared lost when a later-sent packet is acknowledged and a reordering window
-  has passed. It recovers lost retransmissions without waiting for T3, and losses with fewer than 3 packets
-  after them. It also avoids spurious fast retransmits under reordering.
-- **TLP:** when the *last* packets of a burst are lost, nothing follows to trigger a SACK. TLP sends
-  a probe after PTO ≈ 2·SRTT (+200 ms delayed-ACK allowance with one packet in flight) instead of
-  waiting for the RTO, which is at least 1 s. DataChannel traffic is mostly app-limited (messages followed
-  by idle time), so tail loss is the common case.
-
-**Primary metric: loss-detection delay per retransmitted TSN.** `countingConn` records the first send time
-of each TSN and the delay to its retransmission, in units of SRTT. The histogram separates the
-mechanisms: ~1–1.25 RTT is fast retransmit or RACK, ~2 RTT is TLP, ≥ 1 s is T3. The cwnd distribution
-is a secondary view: cwnd also moves for congestion-control reasons and barely matters for app-limited
-traffic. "Time spent at cwnd ≤ 2 MTU" is worth adding as the cost of timeouts.
-
-**Deterministic loss injection.** netem can't target "the last packet of a burst" or "the
-retransmission of TSN x". A `-drop` rule in `countingConn` can, with a fixed seed. It also gives
-exact ground truth and near-zero noise, which makes these scenarios suitable for PR CI.
-
-| scenario | traffic | injected loss | expected with RACK/TLP | without |
-|---|---|---|---|---|
-| tail-loss | bursts of 1–4 messages, then idle, ~200× | last DATA packet of each burst (first transmission only) | ≈ 2·SRTT (+200 ms if one packet in flight) | ≥ 1 s |
-| lost-rtx | bulk | ~1% random, plus the first retransmission of 1 in 10 lost TSNs | about 1 extra RTT | T3 every time |
-| reorder | bulk | netem reorder/jitter, no loss | rtx − drops ≈ 0 | spurious retransmits, cwnd halved |
-| few-behind | bursts of 2–3 packets | first packet of the burst | ~1.25 RTT | T3 |
-
-**A/B comparison:**
-- now: a revision comparison with `base=v1.8.41` (pre-RACK) via dispatch. It's confounded by everything
-  else that changed since.
-- clean ablation: needs an upstream option to disable RACK/TLP, plus exported counters (existing
-  `nT3Timeouts`, `nFastRetrans`, and new RACK-detected and TLP-probe counts).
 
 ### Time-varying network conditions
 
@@ -261,5 +259,5 @@ The purpose is a target, not a gate: "what does a mature transport achieve on th
 ### Upstream (sctp#520)
 
 - `pull_request` + `workflow_run` comment split (D9).
-- Small stats API: export T3, fast-retransmit, RACK and TLP counters.
+- Small stats API: export T3, fast-retransmit, RACK and TLP counters (exact instead of inferred).
 - Decide with maintainers whether this lives in pion/sctp or in pion/scp.
