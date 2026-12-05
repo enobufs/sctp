@@ -2,17 +2,22 @@
 
 Prototype for [sctp#520](https://github.com/pion/sctp/issues/520). On every PR, `.github/workflows/bench.yml`
 builds `sctpbench` from the base and the head revisions and runs both, interleaved, between two
-Linux network namespaces joined by a netem-impaired veth pair. It then posts a base-vs-head table.
-The job only reports. It never fails on a regression.
+Linux network namespaces joined through a netem-impaired "router" namespace. It then posts a
+base-vs-head table. The job only reports. It never fails on a regression.
+
+A separate manual/weekly workflow, `.github/workflows/reference.yml`, runs pion/sctp next to kernel
+TCP and quic-go on the same paths: see [Reference: TCP and QUIC](#reference-tcp-and-quic).
 
 - `sctpbench/`: one peer (sender or receiver). pion/sctp runs directly over a connected UDP socket,
-  with no DTLS or ICE. It writes JSON with goodput, completion time, latency percentiles, CPU,
+  with no DTLS or ICE (`-transport tcp|quic` runs the same workloads over kernel TCP or quic-go). It writes JSON with goodput, completion time, latency percentiles, CPU,
   allocations and wire counters. The wire counters come from parsing SCTP at the `net.Conn`
   boundary: packets, retransmitted TSNs, SACKs and FORWARD-TSNs. It can also write pprof profiles.
 - `report/`: aggregates the JSON into Markdown. It shows medians, and Δ only when an exact
   Mann-Whitney U test gives p < 0.05. CV shows the noise.
-- `netns.sh`: sets up `ns-a ⇄ ns-b` (MTU 1500, offloads off) and applies the named netem profiles.
+- `netns.sh`: sets up `ns-a ⇄ ns-r (bridge) ⇄ ns-b` (MTU 1500, offloads off) and applies the named
+  netem/tbf profiles on the router's ports.
 - `run.sh`: runs the scenarios × N in ABBA order.
+- `ref.sh`: runs the reference scenarios per transport, and the two-flow fairness pairs.
 
 Why it's built this way, its known limitations and what's planned are in [DESIGN.md](DESIGN.md).
 
@@ -242,6 +247,60 @@ The assumptions are independent runs under identical conditions, which interleav
 different loss pattern. With pion's loss recovery, a few runs stall for tens of seconds. Adding runs
 helps only slowly. A fixed loss pattern, or counters such as the timeouts row, retransmissions and stall time,
 would be better signals.
+
+## Reference: TCP and QUIC
+
+Where should pion/sctp aim? `reference.yml` (Actions → Reference → Run workflow; also weekly) runs
+the same workloads over the same paths with five transports, each giving reliable, ordered delivery:
+
+| label | stack | congestion control |
+|---|---|---|
+| `sctp` | pion/sctp (this checkout), one ordered stream | NewReno-style (RFC 9260), RACK/TLP |
+| `quic` | quic-go, one bidirectional stream | NewReno with pacing (RFC 9002) |
+| `tcp-reno` | Linux kernel TCP | Reno: same family as SCTP, so differences are implementation |
+| `tcp-cubic` | Linux kernel TCP | CUBIC: the production default |
+| `tcp-bbr` | Linux kernel TCP | BBR: model-based, not loss-based |
+
+TCP and QUIC carry a byte stream, so each message gets a 4-byte length prefix. Message latency
+includes head-of-line blocking for every transport. Every transport puts ~1228-byte IP packets on
+the wire (SCTP MTU 1191, QUIC 1200-byte datagrams with PMTUD off, TCP MSS 1176), so packet counts
+and loss exposure are comparable.
+
+**Single-flow scenarios** (`ref.sh`): the PR-job scenarios that don't need SCTP drop injection, plus
+`tail-burst`: 200 request/response bursts of 4 messages with 2% random loss on the data path only.
+About 1 in 13 bursts loses a packet, many of them the last one, so burst time p99/max shows tail-loss
+recovery for every transport. (The SCTP-only `-drop` rules parse SCTP chunks, so they can't apply to
+TCP or encrypted QUIC.)
+
+**Fairness** (`fair-*`): two flows start together through the 10 Mbit/s, 1-BDP bottleneck and run
+for 30 s. Throughput is measured from 5 s to 1 s before the first flow ends. `fair-cubic-cubic` is
+the control (two identical kernel flows should share ~50/50).
+
+**Reading the table.** Columns are medians; **bold** is the best per row; *sctp ÷ best* > 1 means
+pion/sctp needs that factor more (time, packets, CPU) or achieves that factor less (↑ rows).
+
+- **Compare CPU and allocations only between `sctp` and `quic`.** Kernel TCP does most of its work in
+  softirq, which isn't attributed to the process, and its allocations are only the harness's.
+  quic-go's CPU includes TLS 1.3 encryption, which raw SCTP here doesn't pay (a DataChannel pays it
+  in DTLS).
+- `timeouts` is `n/a` for QUIC: quic-go exposes no PTO/persistent-congestion counter. TCP's is
+  `tcpi_total_rto` (Linux ≥ 6.7).
+- `retransmitted pkts`: SCTP retransmitted DATA chunks, TCP retransmitted segments, QUIC packets
+  declared lost.
+- `receiver pkts` are acknowledgements (plus the few replies), i.e. ACK overhead.
+- `peak RSS` is the larger of the two processes' maximum resident set size.
+
+Run it locally:
+
+```sh
+(cd bench && go build -o /tmp/sctpbench ./sctpbench)
+sudo bench/netns.sh up
+sudo FAIR_SECONDS=30 bench/ref.sh /tmp/sctpbench /tmp/ref 3     # optional 4th arg: scenario regex
+(cd bench && go run ./report -ref -dir /tmp/ref)
+```
+
+Docker Desktop's kernel has no `tcp_bbr` and can't raise `rmem_max`, so locally the `tcp-bbr` runs fail
+and SCTP/QUIC see receive-buffer drops. Use CI numbers for conclusions.
 
 ## Re-run one scenario in CI
 

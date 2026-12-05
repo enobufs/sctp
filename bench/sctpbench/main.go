@@ -11,6 +11,10 @@
 //
 // SCTP runs directly over a connected UDP socket (no DTLS/ICE). Only long-standing
 // public API is used, so the same source builds against old and new pion/sctp revisions.
+//
+// -transport tcp (Linux kernel TCP, -cc reno|cubic|bbr) and -transport quic (quic-go)
+// run the same workloads over a reliable ordered byte stream, as a reference for
+// what mature transports achieve on the same path. See transport.go.
 package main
 
 import (
@@ -21,7 +25,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"os"
 	"runtime"
 	"runtime/pprof"
@@ -30,19 +33,17 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"github.com/pion/logging"
-	"github.com/pion/sctp"
 )
 
 const (
 	hdrLen       = 16 // seq(8) + send time unix ns(8)
 	doneMarker   = "done"
 	ackMarker    = "ack"
-	bufHigh      = 1 << 20
-	bufLow       = 512 << 10
-	streamID     = 1
 	readBufBytes = 1 << 17
+	// lastFlag marks the final message of a stream workload (top bit of seq).
+	lastFlag = uint64(1) << 63
+	// binMs is the receiver's throughput time-series resolution (stream workload).
+	binMs = 100
 )
 
 type options struct {
@@ -55,14 +56,18 @@ type options struct {
 	burst, bursts                      int
 	drop                               string
 	seed                               uint64
+	transport, cc                      string
+	mss                                int
 }
 
 // Result is what each peer writes to -out.
 type Result struct {
-	Role     string `json:"role"`
-	Workload string `json:"workload"`
-	OK       bool   `json:"ok"`
-	Error    string `json:"error,omitempty"`
+	Role      string `json:"role"`
+	Workload  string `json:"workload"`
+	Transport string `json:"transport"`
+	CC        string `json:"cc,omitempty"`
+	OK        bool   `json:"ok"`
+	Error     string `json:"error,omitempty"`
 
 	// Receiver side.
 	Messages    int64   `json:"messages,omitempty"`
@@ -80,7 +85,22 @@ type Result struct {
 	Mallocs    uint64    `json:"mallocs"`
 	AllocBytes uint64    `json:"alloc_bytes"`
 	Goroutines int       `json:"goroutines_end"`
-	Wire       WireStats `json:"wire"`
+	MaxRSSKB   int64     `json:"max_rss_kb"`
+	Wire       WireStats `json:"wire"` // SCTP only
+
+	// Transport-neutral counters (all transports), filled by benchConn.Finish.
+	// PktsOut: packets this endpoint sent (SCTP/QUIC: datagrams; TCP: segments, data
+	// segments only on the sender). RetransPkts: SCTP retransmitted DATA chunks,
+	// TCP retransmitted segments, QUIC packets declared lost. Timeouts: SCTP T3-rtx
+	// (cwnd collapses), TCP RTOs (tcpi_total_rto); nil when the stack doesn't expose it.
+	PktsOut     uint64 `json:"pkts_out"`
+	RetransPkts uint64 `json:"retrans_pkts"`
+	Timeouts    *int   `json:"timeouts,omitempty"`
+
+	// Stream workload (receiver): bytes received per binMs bin, starting at
+	// BinStartUnixMs. Used to compute throughput shares of competing flows.
+	BinStartUnixMs int64   `json:"bin_start_unix_ms,omitempty"`
+	Bins           []int64 `json:"bins,omitempty"`
 
 	// Sender only: SRTT sampled every traceInterval during the transfer.
 	// SRTT above the path's base RTT is queueing delay at the bottleneck.
@@ -100,9 +120,10 @@ type Result struct {
 	// Burst workload: time from a burst's first Write to the receiver's reply.
 	BurstP50Ms float64 `json:"burst_p50_ms,omitempty"`
 	BurstP90Ms float64 `json:"burst_p90_ms,omitempty"`
+	BurstP99Ms float64 `json:"burst_p99_ms,omitempty"`
 	BurstMaxMs float64 `json:"burst_max_ms,omitempty"`
 
-	// Exported association getters (available on all recent revisions).
+	// End-of-run congestion state (SCTP: exported association getters).
 	SRTTMs   float64 `json:"srtt_ms"`
 	CWNDEnd  uint32  `json:"cwnd_end"`
 	RWNDEnd  uint32  `json:"rwnd_end"`
@@ -135,7 +156,7 @@ type ccTrace struct {
 
 // sampleCC records cwnd/rwnd/SRTT every traceInterval and counts cwnd collapses
 // until stop is closed.
-func sampleCC(assoc *sctp.Association, stop <-chan struct{}, out chan<- ccTrace) {
+func sampleCC(c benchConn, stop <-chan struct{}, out chan<- ccTrace) {
 	var tr ccTrace
 	start := time.Now()
 	nextSample := start
@@ -149,8 +170,9 @@ func sampleCC(assoc *sctp.Association, stop <-chan struct{}, out chan<- ccTrace)
 
 			return
 		case now := <-tick.C:
-			cwnd := assoc.CWND()
-			low := cwnd > 0 && cwnd < collapseMTUs*assoc.MTU()
+			cc := c.CC()
+			cwnd := cc.CWND
+			low := cc.MTU > 0 && cwnd > 0 && cwnd < collapseMTUs*cc.MTU
 			if low && !collapsed {
 				tr.collapses++
 			}
@@ -158,7 +180,7 @@ func sampleCC(assoc *sctp.Association, stop <-chan struct{}, out chan<- ccTrace)
 			if !now.Before(nextSample) {
 				nextSample = nextSample.Add(traceInterval)
 				tr.samples = append(tr.samples, Sample{
-					TMs: now.Sub(start).Milliseconds(), CWND: cwnd, RWND: assoc.RWND(), SRTTMs: assoc.SRTT(),
+					TMs: now.Sub(start).Milliseconds(), CWND: cwnd, RWND: cc.RWND, SRTTMs: cc.SRTTMs,
 				})
 			}
 		}
@@ -167,7 +189,7 @@ func sampleCC(assoc *sctp.Association, stop <-chan struct{}, out chan<- ccTrace)
 
 func main() {
 	opt := parseFlags()
-	res := Result{Role: opt.role, Workload: opt.workload}
+	res := Result{Role: opt.role, Workload: opt.workload, Transport: opt.transport, CC: opt.cc}
 	err := run(opt, &res)
 	if err != nil {
 		res.Error = err.Error()
@@ -188,7 +210,10 @@ func parseFlags() options {
 	flag.StringVar(&opt.role, "role", "", "send or recv")
 	flag.StringVar(&opt.local, "local", "", "local UDP addr")
 	flag.StringVar(&opt.remote, "remote", "", "remote UDP addr")
-	flag.StringVar(&opt.workload, "workload", "bulk", "bulk | small | burst")
+	flag.StringVar(&opt.workload, "workload", "bulk", "bulk | small | burst | stream")
+	flag.StringVar(&opt.transport, "transport", "sctp", "sctp | tcp | quic")
+	flag.StringVar(&opt.cc, "cc", "", "tcp: congestion control (reno, cubic, bbr); default: system default")
+	flag.IntVar(&opt.mss, "mss", refMSS, "tcp: TCP_MAXSEG, so packets match SCTP/QUIC size (0 = kernel default)")
 	flag.StringVar(&size, "size", "20MB", "bulk: total bytes (KB/MB suffix ok)")
 	flag.IntVar(&opt.msgSize, "msgsize", 0, "message size in bytes (default bulk 16384, small 100, burst 1000)")
 	flag.IntVar(&opt.burst, "burst", 4, "burst: messages per burst; the receiver replies after each burst")
@@ -196,7 +221,7 @@ func parseFlags() options {
 	flag.StringVar(&opt.drop, "drop", "", "sender: deterministic drop rules, e.g. tail:4 or rand:0.01,rtx:0.2 (see wire.go)")
 	flag.Uint64Var(&opt.seed, "seed", 1, "seed for rand/rtx drop rules")
 	flag.IntVar(&opt.rate, "rate", 500, "small: messages per second")
-	flag.DurationVar(&opt.duration, "duration", 10*time.Second, "small: send duration")
+	flag.DurationVar(&opt.duration, "duration", 10*time.Second, "small, stream: send duration")
 	flag.DurationVar(&opt.timeout, "timeout", 3*time.Minute, "abort the run after this long")
 	flag.StringVar(&opt.out, "out", "", "result JSON path (default stdout)")
 	flag.StringVar(&opt.cpuProfile, "cpuprofile", "", "write CPU profile")
@@ -242,21 +267,28 @@ func parseSize(s string) (int64, error) {
 	return n * mult, err
 }
 
-// expectedMessages returns how many messages the workload sends.
+// expectedMessages returns how many messages the workload sends (-1: unknown).
 func (o options) expectedMessages() int64 {
 	switch o.workload {
 	case "small":
 		return int64(o.duration.Seconds() * float64(o.rate))
 	case "burst":
 		return int64(o.burst) * int64(o.bursts)
+	case "stream":
+		return -1 // until the sender's last-flagged message
 	}
 
 	return (o.size + int64(o.msgSize) - 1) / int64(o.msgSize)
 }
 
 func run(opt options, res *Result) error { //nolint:cyclop
-	if opt.workload != "bulk" && opt.workload != "small" && opt.workload != "burst" {
+	switch opt.workload {
+	case "bulk", "small", "burst", "stream":
+	default:
 		return fmt.Errorf("unknown workload %q", opt.workload)
+	}
+	if opt.role != "send" && opt.role != "recv" {
+		return fmt.Errorf("unknown role %q", opt.role)
 	}
 	stopProf, err := startProfiles(opt)
 	if err != nil {
@@ -264,70 +296,46 @@ func run(opt options, res *Result) error { //nolint:cyclop
 	}
 	defer stopProf()
 
-	laddr, err := net.ResolveUDPAddr("udp", opt.local)
-	if err != nil {
-		return err
-	}
-	raddr, err := net.ResolveUDPAddr("udp", opt.remote)
-	if err != nil {
-		return err
-	}
-	// A connected UDP socket on both ends keeps the peers symmetric and
-	// avoids needing a packet-conn adapter on the server side.
-	udp, err := net.DialUDP("udp", laddr, raddr)
-	if err != nil {
-		return err
-	}
-	_ = udp.SetReadBuffer(4 << 20)
-	_ = udp.SetWriteBuffer(4 << 20)
-	var drop *dropRules
-	if opt.role == "send" {
-		if drop, err = parseDropRules(opt.drop, opt.seed); err != nil {
-			return err
-		}
-	}
-	conn := newCountingConn(udp, drop)
-
-	lf := logging.NewDefaultLoggerFactory()
-	lf.DefaultLogLevel = logging.LogLevelError
-	cfg := sctp.Config{NetConn: conn, LoggerFactory: lf, Name: opt.role}
+	// A hung peer must not hang CI: write what we know and exit.
+	deadline := time.AfterFunc(opt.timeout, func() {
+		log.Printf("timeout after %v, aborting", opt.timeout)
+		_ = writeJSON(opt.out, &Result{Role: opt.role, Workload: opt.workload, Transport: opt.transport,
+			Error: fmt.Sprintf("timeout after %v", opt.timeout)})
+		os.Exit(1)
+	})
+	defer deadline.Stop()
 
 	cpu0 := cpuSeconds()
 	var ms0 runtime.MemStats
 	runtime.ReadMemStats(&ms0)
 	t0 := time.Now()
 
-	var assoc *sctp.Association
-	if opt.role == "send" {
-		assoc, err = sctp.Client(cfg) //nolint:staticcheck // Config API exists on every revision we compare.
-	} else {
-		assoc, err = sctp.Server(cfg) //nolint:staticcheck
+	var c benchConn
+	switch opt.transport {
+	case "sctp":
+		c, err = newSCTPConn(opt)
+	case "tcp":
+		c, err = newTCPConn(opt)
+	case "quic":
+		c, err = newQUICConn(opt)
+	default:
+		err = fmt.Errorf("unknown transport %q", opt.transport)
 	}
 	if err != nil {
-		return fmt.Errorf("association: %w", err)
+		return fmt.Errorf("%s setup: %w", opt.transport, err)
 	}
 	res.SetupS = time.Since(t0).Seconds()
 
-	deadline := time.AfterFunc(opt.timeout, func() {
-		log.Printf("timeout after %v, aborting", opt.timeout)
-		assoc.Abort("bench timeout")
-		_ = udp.Close()
-	})
-	defer deadline.Stop()
-
-	switch opt.role {
-	case "send":
+	if opt.role == "send" {
 		stop, trCh := make(chan struct{}), make(chan ccTrace, 1)
-		go sampleCC(assoc, stop, trCh)
-		err = runSender(opt, assoc, res)
+		go sampleCC(c, stop, trCh)
+		err = runSender(opt, c, res)
 		close(stop)
 		tr := <-trCh
 		res.Trace, res.CwndCollapses = tr.samples, tr.collapses
 		res.SRTTMeanMs, res.SRTTP95Ms = srttStats(res.Trace)
-	case "recv":
-		err = runReceiver(opt, assoc, res)
-	default:
-		err = fmt.Errorf("unknown role %q", opt.role)
+	} else {
+		err = runReceiver(opt, c, res)
 	}
 
 	var ms1 runtime.MemStats
@@ -336,41 +344,25 @@ func run(opt options, res *Result) error { //nolint:cyclop
 	res.Mallocs = ms1.Mallocs - ms0.Mallocs
 	res.AllocBytes = ms1.TotalAlloc - ms0.TotalAlloc
 	res.Goroutines = runtime.NumGoroutine()
-	res.Wire = conn.Stats()
-	res.RtxDelayP50Ms, res.RtxDelayP90Ms, res.RtxDelayMaxMs = summarize(res.Wire.RtxDelaysMs)
-	res.ReRtxDelayP50Ms, _, res.ReRtxDelayMaxMs = summarize(res.Wire.ReRtxDelaysMs)
-	res.SRTTMs = assoc.SRTT()
-	res.CWNDEnd = assoc.CWND()
-	res.RWNDEnd = assoc.RWND()
-	res.AssocTxB = assoc.BytesSent()
-	res.AssocRxB = assoc.BytesReceived()
+	res.MaxRSSKB = maxRSSKB()
+	c.Finish(res)
+	if opt.role == "send" && opt.transport == "sctp" {
+		// Only a T3-rtx timeout collapses pion's cwnd (see collapseMTUs).
+		n := res.CwndCollapses
+		res.Timeouts = &n
+	}
 
 	if opt.memProfile != "" {
 		if perr := writeProfile("allocs", opt.memProfile); perr != nil && err == nil {
 			err = perr
 		}
 	}
-	_ = assoc.Close()
-	_ = udp.Close()
+	_ = c.Close()
 
 	return err
 }
 
-func runSender(opt options, assoc *sctp.Association, res *Result) error { //nolint:cyclop,gocognit
-	stream, err := assoc.OpenStream(streamID, sctp.PayloadTypeWebRTCBinary)
-	if err != nil {
-		return fmt.Errorf("open stream: %w", err)
-	}
-	// DataChannel-style backpressure: keep at most bufHigh bytes queued.
-	lowCh := make(chan struct{}, 1)
-	stream.SetBufferedAmountLowThreshold(bufLow)
-	stream.OnBufferedAmountLow(func() {
-		select {
-		case lowCh <- struct{}{}:
-		default:
-		}
-	})
-
+func runSender(opt options, c benchConn, res *Result) error { //nolint:cyclop,gocognit
 	total := opt.expectedMessages()
 	msg := make([]byte, opt.msgSize)
 	reply := make([]byte, 64)
@@ -381,16 +373,10 @@ func runSender(opt options, assoc *sctp.Association, res *Result) error { //noli
 		interval = time.Second / time.Duration(opt.rate)
 	}
 	start := time.Now()
-	for i := int64(0); i < total; i++ {
+	for i := int64(0); total < 0 || i < total; i++ {
 		if interval > 0 {
 			if d := time.Until(start.Add(time.Duration(i) * interval)); d > 0 {
 				time.Sleep(d)
-			}
-		}
-		for stream.BufferedAmount() > bufHigh {
-			select {
-			case <-lowCh:
-			case <-time.After(time.Second):
 			}
 		}
 		n := len(msg)
@@ -402,15 +388,23 @@ func runSender(opt options, assoc *sctp.Association, res *Result) error { //noli
 		if opt.workload == "burst" && i%int64(opt.burst) == 0 {
 			burstStart = time.Now()
 		}
-		binary.BigEndian.PutUint64(msg[0:8], uint64(i))                      //nolint:gosec
+		seq := uint64(i) //nolint:gosec
+		last := opt.workload == "stream" && time.Since(start) >= opt.duration
+		if last {
+			seq |= lastFlag
+		}
+		binary.BigEndian.PutUint64(msg[0:8], seq)
 		binary.BigEndian.PutUint64(msg[8:16], uint64(time.Now().UnixNano())) //nolint:gosec
-		if _, err = stream.Write(msg[:n]); err != nil {
+		if err := c.WriteMsg(msg[:n]); err != nil {
 			return fmt.Errorf("write #%d: %w", i, err)
+		}
+		if last {
+			break
 		}
 		// Burst: wait for the receiver's reply before the next burst, so the sender
 		// is idle after each burst and a lost last chunk is a true tail loss.
 		if opt.workload == "burst" && (i+1)%int64(opt.burst) == 0 {
-			rn, rerr := stream.Read(reply)
+			rn, rerr := c.ReadMsg(reply)
 			if rerr != nil {
 				return fmt.Errorf("waiting for burst reply: %w", rerr)
 			}
@@ -422,38 +416,34 @@ func runSender(opt options, assoc *sctp.Association, res *Result) error { //noli
 	}
 	if len(burstMs) > 0 {
 		res.BurstP50Ms, res.BurstP90Ms, res.BurstMaxMs = summarize(burstMs)
+		sort.Float64s(burstMs)
+		res.BurstP99Ms = pct(burstMs, 99)
 	}
 
 	// Wait for the receiver to confirm it got everything, so retransmissions
 	// and the sender's CPU for the tail are included.
 	buf := make([]byte, 64)
-	n, err := stream.Read(buf)
+	n, err := c.ReadMsg(buf)
 	if err != nil {
 		return fmt.Errorf("waiting for done: %w", err)
 	}
 	if string(buf[:n]) != doneMarker {
 		return fmt.Errorf("unexpected reply %q", buf[:n])
 	}
-	// Linger past the delayed-ack timer (200 ms) so "done" gets SACKed and
-	// the receiver's drain wait returns promptly.
-	time.Sleep(300 * time.Millisecond)
+	c.Linger()
 
 	return nil
 }
 
-func runReceiver(opt options, assoc *sctp.Association, res *Result) error {
-	stream, err := assoc.AcceptStream()
-	if err != nil {
-		return fmt.Errorf("accept stream: %w", err)
-	}
+func runReceiver(opt options, c benchConn, res *Result) error { //nolint:cyclop
 	total := opt.expectedMessages()
-	lat := make([]float64, 0, total)
+	lat := make([]float64, 0, max(total, 1024))
 	buf := make([]byte, readBufBytes)
 	var firstSend int64
 	var bytes int64
 	var lastRecv time.Time
-	for res.Messages < total {
-		n, rerr := stream.Read(buf)
+	for total < 0 || res.Messages < total {
+		n, rerr := c.ReadMsg(buf)
 		if rerr != nil {
 			if errors.Is(rerr, io.EOF) {
 				rerr = io.ErrUnexpectedEOF
@@ -465,6 +455,7 @@ func runReceiver(opt options, assoc *sctp.Association, res *Result) error {
 		if n < hdrLen {
 			return fmt.Errorf("short message (%d bytes)", n)
 		}
+		seq := binary.BigEndian.Uint64(buf[0:8])
 		sent := int64(binary.BigEndian.Uint64(buf[8:16])) //nolint:gosec
 		if res.Messages == 0 {
 			firstSend = sent
@@ -472,8 +463,14 @@ func runReceiver(opt options, assoc *sctp.Association, res *Result) error {
 		lat = append(lat, float64(lastRecv.UnixNano()-sent)/1e6)
 		bytes += int64(n)
 		res.Messages++
+		if opt.workload == "stream" {
+			res.addToBin(lastRecv, n)
+			if seq&lastFlag != 0 {
+				break
+			}
+		}
 		if opt.workload == "burst" && res.Messages%int64(opt.burst) == 0 {
-			if _, err = stream.Write([]byte(ackMarker)); err != nil {
+			if err := c.WriteMsg([]byte(ackMarker)); err != nil {
 				return fmt.Errorf("write burst reply: %w", err)
 			}
 		}
@@ -487,13 +484,26 @@ func runReceiver(opt options, assoc *sctp.Association, res *Result) error {
 	res.LatP50Ms, res.LatP90Ms, res.LatP99Ms = pct(lat, 50), pct(lat, 90), pct(lat, 99)
 	res.LatMaxMs = lat[len(lat)-1]
 
-	if _, err = stream.Write([]byte(doneMarker)); err != nil {
+	if err := c.WriteMsg([]byte(doneMarker)); err != nil {
 		return fmt.Errorf("write done: %w", err)
 	}
 	// Give the done message time to be acknowledged before closing.
-	waitDrained(stream, 2*time.Second)
+	c.Drain(2 * time.Second)
 
 	return nil
+}
+
+// addToBin adds n bytes received at t to the throughput time series.
+func (r *Result) addToBin(t time.Time, n int) {
+	ms := t.UnixMilli()
+	if r.Bins == nil {
+		r.BinStartUnixMs = ms / binMs * binMs
+	}
+	i := int((ms - r.BinStartUnixMs) / binMs)
+	for len(r.Bins) <= i {
+		r.Bins = append(r.Bins, 0)
+	}
+	r.Bins[i] += int64(n)
 }
 
 func srttStats(tr []Sample) (mean, p95 float64) {
@@ -523,13 +533,6 @@ func summarize(v []float64) (p50, p90, maxV float64) {
 	return pct(s, 50), pct(s, 90), s[len(s)-1]
 }
 
-func waitDrained(s *sctp.Stream, max time.Duration) {
-	end := time.Now().Add(max)
-	for s.BufferedAmount() > 0 && time.Now().Before(end) {
-		time.Sleep(5 * time.Millisecond)
-	}
-}
-
 func pct(sorted []float64, p float64) float64 {
 	if len(sorted) == 0 {
 		return 0
@@ -547,6 +550,16 @@ func cpuSeconds() float64 {
 	tv := func(t syscall.Timeval) float64 { return float64(t.Sec) + float64(t.Usec)/1e6 }
 
 	return tv(ru.Utime) + tv(ru.Stime)
+}
+
+// maxRSSKB is the process's peak resident set size in KiB (Linux reports KiB).
+func maxRSSKB() int64 {
+	var ru syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
+		return 0
+	}
+
+	return int64(ru.Maxrss) //nolint:unconvert // int32 on some platforms
 }
 
 func startProfiles(opt options) (func(), error) {

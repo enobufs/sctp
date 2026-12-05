@@ -17,7 +17,7 @@ Answer, on every PR, with numbers a reviewer can trust:
 
 Later goals (see [Roadmap](#roadmap)):
 
-3. How does pion/sctp compare to mature transports (TCP, QUIC) and to libwebrtc's dcsctp?
+3. How does pion/sctp compare to mature transports (TCP, QUIC) and to libwebrtc's dcsctp? (D11)
 4. Does loss recovery (RACK, TLP) behave as designed, and how does it change between versions? (D10)
 
 ## Non-goals (for now)
@@ -37,7 +37,7 @@ PR opened/updated
        ├─ checkout head (merge commit) + git worktree for base
        ├─ copy head's bench/ into the base worktree         (D3)
        ├─ build sctpbench-base, sctpbench-head, report
-       ├─ netns.sh up: ns-a ⇄ veth ⇄ ns-b                  (D2)
+       ├─ netns.sh up: ns-a ⇄ ns-r (bridge) ⇄ ns-b         (D2)
        ├─ run.sh: for each scenario
        │    netns.sh profile <p>  (tc qdiscs per direction)
        │    N × ABBA:  receiver in ns-b, sender in ns-a      (D4)
@@ -51,10 +51,12 @@ Components:
 | path | role |
 |---|---|
 | `sctpbench/` | one peer (`-role send|recv`). pion/sctp over a connected UDP socket. Writes one JSON per run. |
+| `sctpbench/transport.go` | `benchConn`: the workloads run over this; `tsctp.go`, `ttcp_linux.go`, `tquic.go` implement it (D11). |
 | `sctpbench/wire.go` | `countingConn`: parses SCTP chunks at the `net.Conn` boundary (D5). |
-| `netns.sh` | namespaces, veth, qdisc profiles, tc drop counters. |
+| `netns.sh` | namespaces, bridge, qdisc profiles, tc drop counters. |
 | `run.sh` | scenario table (name, profile, workload, description), ABBA loop, per-run net JSON. |
-| `report/` | aggregates JSON into Markdown and summary JSON. |
+| `ref.sh` | reference scenarios per transport and fairness pairs (D11); run by `reference.yml`. |
+| `report/` | aggregates JSON into Markdown and summary JSON; `-ref` for the transport comparison. |
 
 ## Decisions
 
@@ -71,17 +73,24 @@ Each decision lists what was chosen, why, and what was rejected.
 
 ### D2. tc/netem in Linux network namespaces
 
-- **Chosen:** two namespaces joined by a veth pair (MTU 1500, GSO/GRO/TSO off), with qdiscs on each
-  veth's egress so each direction is shaped independently. The bottleneck uses `tbf` with an explicit
-  tail-drop limit. The whole RTT sits on the return path, so the delay line is never inside the
-  bottleneck queue and no qdisc nesting is needed.
+- **Chosen:** two endpoint namespaces joined through a bridge in a third "router" namespace (veth
+  MTU 1500; GSO/GRO/TSO and UDP segmentation off, and `netns.sh up` fails if they can't be turned off).
+  The qdiscs sit on the router's two ports, so each direction is shaped independently and no queue
+  is on an endpoint. The bottleneck uses `tbf` with an explicit tail-drop limit. The whole RTT sits
+  on the return path, so the delay line is never inside the bottleneck queue and no qdisc nesting is
+  needed.
 - **Why:** it's the kernel's real queueing and timing, standard, and available on GitHub-hosted runners
-  with passwordless sudo. Later it can host Chrome or kernel TCP unchanged, which matters for
-  reference comparisons.
+  with passwordless sudo. It hosts kernel TCP and quic-go unchanged (D11), and later Chrome.
+- **Why a router namespace:** the first version put the qdiscs on the sender's own veth. That's fine
+  for UDP, but kernel TCP sees its own device queue: TCP Small Queues and local backpressure throttle
+  it before the tbf queue overflows, so TCP showed zero retransmissions through a 1-BDP bottleneck.
+  No real bottleneck behaves like that.
+- **Why offloads must be off:** with TSO/GSO, kernel TCP and quic-go (UDP GSO) send 64 KB
+  super-packets that netem drops, delays and queues as one unit. A local run without `ethtool`
+  showed QUIC with 1 drop in ~3600 packets at "1% loss" and TCP at 29 Gbit/s.
 - **Rejected:** pion/transport `vnet`. It's deterministic but a simulation, and other stacks can't use
   it. It may come back as a fixed-seed backend for deterministic metrics.
-- **Known gaps:** the tbf queue is on the sender's own veth. For UDP this behaves like a remote queue,
-  but a third "router" namespace would be cleaner. netem loss isn't seeded (see Limitations).
+- **Known gaps:** netem loss isn't seeded (see Limitations).
 
 ### D3. Head's harness in both builds; separate Go module
 
@@ -208,6 +217,40 @@ versions** (e.g. `v1.8.41` → main, or base → a PR), not on vs off.
   datagrams at tens of Mbit/s. That was the cause of Docker's low rtt50-bulk throughput. `netns.sh up`
   raises `rmem_max` where the kernel allows it (CI VMs, not Docker).
 
+### D11. Reference transports: kernel TCP and quic-go
+
+The purpose is a target, not a gate: what does a mature transport achieve on the same path, for
+reliable ordered delivery? Congestion control, loss and tail-loss recovery, fairness, and CPU/memory.
+
+- **Chosen:** the same binary and workloads with `-transport sctp|tcp|quic`, behind one interface
+  (`benchConn`: write/read a message, sample cwnd/SRTT, final counters). SCTP code paths are
+  unchanged, so the PR job's numbers keep their meaning.
+  - **TCP:** Linux kernel, `-cc reno|cubic|bbr` via `TCP_CONGESTION`; cwnd, SRTT, retransmissions and
+    RTOs from `TCP_INFO`. Socket buffers are left to autotuning (setting `SO_RCVBUF` disables it).
+    `tcp_no_metrics_save` plus a metrics flush before every run, so one run's ssthresh can't leak
+    into the next. Reno is in the same family as SCTP's algorithm, so a gap there is implementation, not algorithm.
+  - **QUIC:** quic-go, one bidirectional stream. It's userspace Go over UDP like pion, so CPU and allocations
+    are comparable. Its congestion control is NewReno with pacing. Stats come from
+    `Conn.ConnectionStats()`: no timeout counter, so that row is `n/a`.
+  - **Equal packet size:** ~1228-byte IP packets for all three (SCTP MTU 1191, QUIC 1200 with PMTUD
+    off, TCP MSS 1176). Otherwise TCP's 1448-byte segments would need fewer packets and see less loss
+    per byte.
+  - **Framing:** TCP and QUIC get a 4-byte length prefix per message; latency is measured the same
+    way for all (sender timestamp in the message, read on the same host clock).
+- **Scenarios:** the PR scenarios that don't depend on SCTP-specific drop injection, plus `tail-burst`
+  (random loss on the data path with the request/response workload: tail-loss recovery for every
+  transport). SCTP's `-drop` rules parse SCTP chunks; TCP is in the kernel and QUIC is encrypted.
+- **Fairness:** `-workload stream` sends for a fixed time; the receiver bins bytes per 100 ms on the
+  shared clock. Two flows start together; the report computes each flow's throughput over the
+  overlap window (from 5 s to 1 s before the first flow ends), the share and Jain's index.
+  `fair-cubic-cubic` is the control.
+- **Not compared:** CPU against kernel TCP (softirq work isn't attributed to the process). quic-go's
+  CPU includes TLS 1.3; raw SCTP pays no crypto here.
+- **Not per PR:** `reference.yml` runs on demand and weekly. These numbers move only with the kernel,
+  quic-go or pion/sctp.
+- **Next:** dcsctp (via Chrome) in the DataChannel tier; time-varying conditions (Roadmap), where
+  reaction speed matters most; a staggered-start fairness variant (convergence time).
+
 ## Limitations
 
 - **Unseeded netem loss.** Every run sees a different loss pattern, so lossy wall-clock CV is 14–85%.
@@ -230,25 +273,6 @@ Metrics:
 - **re-convergence time:** receiver throughput in 100 ms bins reaching 90% of the new rate
 - **overshoot after a step down:** peak SRTT and drops
 - **timeouts during transitions**
-
-### Reference transports: TCP and QUIC
-
-The purpose is a target, not a gate: "what does a mature transport achieve on the same path?"
-
-- `sctpbench -transport tcp`, with per-socket congestion control via `TCP_CONGESTION`:
-  - Reno: same algorithm family as SCTP, so it shows the implementation gap
-  - CUBIC: the production default
-  - BBR: model-based
-  - cwnd/SRTT from `TCP_INFO`
-- `-transport quic` with quic-go: Go, userspace, over UDP. It's the closest comparison, including CPU
-  and allocations.
-- Compare utilization, queueing delay, drops, timeouts and recovery times. Don't compare CPU against
-  kernel TCP.
-- The Mathis bound (MSS/RTT × 1.22/√p, ~2.9 Mbit/s at 50 ms RTT and 1% loss) is a sanity reference for
-  Reno-style recovery.
-- Runs in a separate `reference.yml`, manual or nightly. These numbers change only with the kernel
-  or quic-go, so running them per PR adds time without information.
-- The most relevant reference remains dcsctp via Chrome, in the DataChannel tier.
 
 ### Report
 

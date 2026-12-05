@@ -67,7 +67,7 @@ jobs:
 
       - name: Set up netns + netem
         run: |
-          sudo apt-get install -y -qq ethtool >/dev/null || true
+          sudo apt-get install -y -qq ethtool >/dev/null
           uname -r; tc -V
           sudo bench/netns.sh up
 

@@ -1,0 +1,90 @@
+# SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
+# SPDX-License-Identifier: MIT
+#
+# Reference run: pion/sctp next to kernel TCP (Reno, CUBIC, BBR) and quic-go on the
+# same netem paths, plus two-flow fairness. Not per PR: these numbers only change
+# with the kernel, quic-go, or pion/sctp itself. See bench/DESIGN.md (D11).
+
+name: Reference
+
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: runs per transport per scenario
+        default: '3'
+      filter:
+        description: scenario regex (e.g. ^fair to run only fairness)
+        default: '.'
+      fair_seconds:
+        description: duration of each fairness run (s)
+        default: '30'
+  schedule:
+    - cron: '17 4 * * 1' # weekly, Monday 04:17 UTC
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reference-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  reference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      N: ${{ inputs.runs || '3' }}
+      FILTER: ${{ inputs.filter || '.' }}
+      FAIR_SECONDS: ${{ inputs.fair_seconds || '30' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
+      - name: Build
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          cd bench
+          go build -trimpath -o "$RUNNER_TEMP/bin/sctpbench" ./sctpbench
+          go build -o "$RUNNER_TEMP/bin/report" ./report
+          echo "SCTP_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "QUIC_VER=$(go list -m -f '{{.Version}}' github.com/quic-go/quic-go)" >> "$GITHUB_ENV"
+
+      - name: Set up netns + netem
+        run: |
+          sudo apt-get install -y -qq ethtool >/dev/null
+          uname -r; tc -V
+          sudo bench/netns.sh up
+          cat /proc/sys/net/ipv4/tcp_available_congestion_control
+
+      - name: Run
+        run: |
+          start=$(date +%s)
+          sudo FAIR_SECONDS="$FAIR_SECONDS" bench/ref.sh "$RUNNER_TEMP/bin/sctpbench" "$RUNNER_TEMP/results" "$N" "$FILTER"
+          echo "RUN_SECONDS=$(( $(date +%s) - start ))" >> "$GITHUB_ENV"
+
+      - name: Report
+        if: ${{ !cancelled() }}
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/results" || true
+          meta="pion/sctp \`$SCTP_SHA\` · quic-go \`$QUIC_VER\` · Linux \`$(uname -r)\` TCP · N=$N · scenarios \`$FILTER\` · \
+          bench time ${RUN_SECONDS:-?}s · [run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
+          "$RUNNER_TEMP/bin/report" -ref -dir "$RUNNER_TEMP/results" -meta "$meta" \
+            -docs "${{ github.server_url }}/${{ github.repository }}/blob/${{ github.sha }}/bench/README.md" > "$RUNNER_TEMP/report.md"
+          cat "$RUNNER_TEMP/report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reference-results
+          path: |
+            ${{ runner.temp }}/results
+            ${{ runner.temp }}/report.md
+
+      - name: Tear down
+        if: always()
+        run: sudo bench/netns.sh down

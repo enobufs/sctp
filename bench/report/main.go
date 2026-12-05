@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
 // SPDX-License-Identifier: MIT
 
-// Command report aggregates sctpbench results into a Markdown base-vs-head table.
+// Command report aggregates sctpbench results into a Markdown base-vs-head table,
+// or with -ref into a transport comparison (ref.sh output, see ref.go).
 //
 // Layout expected under -dir:
 //
@@ -55,6 +56,17 @@ type result struct {
 	BurstP90Ms  float64 `json:"burst_p90_ms"`
 	BurstMaxMs  float64 `json:"burst_max_ms"`
 	Wire        wire    `json:"wire"`
+
+	// Transport-neutral fields (reference runs).
+	Transport      string   `json:"transport"`
+	LatMaxMs       float64  `json:"lat_max_ms"`
+	BurstP99Ms     float64  `json:"burst_p99_ms"`
+	PktsOut        float64  `json:"pkts_out"`
+	RetransPkts    float64  `json:"retrans_pkts"`
+	Timeouts       *float64 `json:"timeouts"`
+	MaxRSSKB       float64  `json:"max_rss_kb"`
+	BinStartUnixMs int64    `json:"bin_start_unix_ms"`
+	Bins           []int64  `json:"bins"`
 }
 
 type netResult struct {
@@ -148,7 +160,21 @@ func main() {
 	meta := flag.String("meta", "", "extra Markdown line under the heading (refs, N, runtime)")
 	jsonOut := flag.String("json", "", "also write per-metric summary JSON here")
 	docs := flag.String("docs", "", "URL of bench/README.md; adds per-scenario and metric links")
+	ref := flag.Bool("ref", false, "reference report: transports side by side (ref.sh output)")
 	flag.Parse()
+
+	if *ref {
+		if *title == flag.Lookup("title").DefValue {
+			*title = "SCTP reference: pion/sctp vs TCP and QUIC"
+		}
+		out, err := refReport(*dir, *title, *meta, *docs)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Print(out)
+
+		return
+	}
 
 	scenarios, err := os.ReadDir(*dir)
 	if err != nil {
