@@ -250,8 +250,16 @@ reliable ordered delivery? Congestion control, loss and tail-loss recovery, fair
   shared clock. Two flows start together; the report computes each flow's throughput over the
   overlap window (from 5 s to 1 s before the first flow ends), the share and Jain's index.
   `fair-cubic-cubic` is the control.
-- **Not compared:** CPU against kernel TCP (softirq work isn't attributed to the process). quic-go's
-  CPU includes TLS 1.3; raw SCTP pays no crypto here.
+- **CPU, two views:** process CPU (`getrusage`, sender + receiver) misses softirq work the kernel
+  charges to whoever is running, which is most of kernel TCP's cost, so it compares only sctp and
+  quic. System CPU covers all transports: the sender reads `/proc/stat` before and after its run and
+  takes busy = CPUs × wall time − (idle + iowait + steal); `ref.sh` measures the idle rate first and
+  the report subtracts it. Busy is derived from idle because the user/system/softirq fields are
+  tick-sampled on kernels without `VIRT_CPU_ACCOUNTING`/`IRQ_TIME_ACCOUNTING`: on Docker Desktop's
+  kernel they read half of `getrusage` for the bench's short wake-ups. NO_HZ idle time is measured
+  from timestamps, and interrupt work on an idle CPU isn't counted as idle. System CPU also counts
+  the router's netem work and the harness's fixed overhead (10 ms cwnd sampler, Go runtime), the same
+  for every transport. quic-go's CPU includes TLS 1.3; raw SCTP pays no crypto here.
 - **Not per PR:** `reference.yml` runs on demand and weekly. These numbers move only with the kernel,
   quic-go or pion/sctp.
 - **Next:** dcsctp (via Chrome) in the DataChannel tier; time-varying conditions (Roadmap), where

@@ -10,6 +10,7 @@
 #
 # Single-flow results: <out>/<scenario>/<transport>-<i>.{send,recv,net}.json
 # Fairness results:    <out>/<scenario>/<i>.{a,b}.{send,recv}.json + <i>.net.json
+# Idle CPU baseline:   <out>/baseline.json (machine-wide busy CPU-s per s, from /proc/stat)
 set -euo pipefail
 
 BIN=$1 OUT=$2 N=${3:-3} FILTER=${4:-.}
@@ -21,7 +22,7 @@ TRANSPORTS=(sctp quic tcp-reno tcp-cubic tcp-bbr)
 
 # name | netem profile | workload flags | one-line description (no '|')
 SCENARIOS=(
-  "clean-bulk|clean|-workload bulk -size 20MB|20 MB, no delay or loss. Per-byte cost; kernel TCP CPU is mostly not attributed to the process."
+  "clean-bulk|clean|-workload bulk -size 20MB|20 MB, no delay or loss. Per-byte cost: compare system CPU across all transports."
   "rtt50-bulk|rtt50|-workload bulk -size 20MB|20 MB over a 50 ms RTT, no loss. Window growth and flow-control limits."
   "rtt50-loss1-bulk|rtt50-loss1|-workload bulk -size 4MB|4 MB over a 50 ms RTT with 1% random loss each way. Loss recovery and congestion response."
   "burst-bulk|burst2|-workload bulk -size 2MB|2 MB over a 50 ms RTT with bursty (~2%) loss each way. Recovery from loss bursts."
@@ -96,6 +97,19 @@ fair_run() { # dir i label-a label-b
   net_json "$dir/$i.net.json" "$d0" "$sb0"
   for f in a b; do [[ -s "$dir/$i.$f.log" ]] || rm -f "$dir/$i.$f.log"; done
 }
+
+# "<monotonic-ish wall s> <idle+iowait+steal ticks> <ncpu>", as in sctpbench's sysSnap
+# (busy = ncpu x wall - idle: tick-sampled user/system fields undercount short wake-ups).
+proc_cpu() { echo "$(date +%s.%N) $(awk '/^cpu /{i=$5+$6+$9} /^cpu[0-9]/{n++} END{print i, n}' /proc/stat)"; }
+
+# Idle baseline: the report subtracts rate x window from each run's system CPU,
+# so background daemons and idle waits inside the window (e.g. SCTP's linger) don't count.
+mkdir -p "$OUT"
+c0=$(proc_cpu); sleep "${IDLE_SECONDS:-5}"; c1=$(proc_cpu)
+awk -v a="$c0" -v b="$c1" 'BEGIN{split(a, x, " "); split(b, y, " "); t = y[1] - x[1]
+  printf "{\"idle_busy_cpu_per_s\": %.4f, \"seconds\": %.2f, \"cpus\": %d}\n", (x[3] * t - (y[2] - x[2]) / 100) / t, t, x[3]}' \
+  > "$OUT/baseline.json"
+echo "idle baseline: $(cat "$OUT/baseline.json")"
 
 for sc in "${SCENARIOS[@]}"; do
   IFS='|' read -r name prof flags desc <<<"$sc"

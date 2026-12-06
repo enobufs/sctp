@@ -65,6 +65,8 @@ type result struct {
 	RetransPkts    float64  `json:"retrans_pkts"`
 	Timeouts       *float64 `json:"timeouts"`
 	MaxRSSKB       float64  `json:"max_rss_kb"`
+	SysCPUSeconds  *float64 `json:"sys_cpu_s"`
+	SysWindowS     float64  `json:"sys_window_s"`
 	BinStartUnixMs int64    `json:"bin_start_unix_ms"`
 	Bins           []int64  `json:"bins"`
 }

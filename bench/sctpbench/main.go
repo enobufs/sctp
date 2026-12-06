@@ -80,13 +80,18 @@ type Result struct {
 	LatMaxMs    float64 `json:"lat_max_ms,omitempty"`
 
 	// Both sides.
-	SetupS     float64   `json:"setup_s"`
-	CPUSeconds float64   `json:"cpu_s"`
-	Mallocs    uint64    `json:"mallocs"`
-	AllocBytes uint64    `json:"alloc_bytes"`
-	Goroutines int       `json:"goroutines_end"`
-	MaxRSSKB   int64     `json:"max_rss_kb"`
-	Wire       WireStats `json:"wire"` // SCTP only
+	SetupS     float64 `json:"setup_s"`
+	CPUSeconds float64 `json:"cpu_s"`
+	Mallocs    uint64  `json:"mallocs"`
+	AllocBytes uint64  `json:"alloc_bytes"`
+	Goroutines int     `json:"goroutines_end"`
+	MaxRSSKB   int64   `json:"max_rss_kb"`
+	// Sender only: machine-wide busy CPU over the same window as CPUSeconds (all
+	// processes and kernel work, incl. softirq; see sysSnap), and that window's
+	// wall time, so an idle baseline rate can be subtracted. Linux only.
+	SysCPUSeconds *float64  `json:"sys_cpu_s,omitempty"`
+	SysWindowS    float64   `json:"sys_window_s,omitempty"`
+	Wire          WireStats `json:"wire"` // SCTP only
 
 	// Transport-neutral counters (all transports), filled by benchConn.Finish.
 	// PktsOut: packets this endpoint sent (SCTP/QUIC: datagrams; TCP: segments, data
@@ -306,6 +311,7 @@ func run(opt options, res *Result) error { //nolint:cyclop
 	defer deadline.Stop()
 
 	cpu0 := cpuSeconds()
+	sys0 := readSysSnap()
 	var ms0 runtime.MemStats
 	runtime.ReadMemStats(&ms0)
 	t0 := time.Now()
@@ -341,6 +347,11 @@ func run(opt options, res *Result) error { //nolint:cyclop
 	var ms1 runtime.MemStats
 	runtime.ReadMemStats(&ms1)
 	res.CPUSeconds = cpuSeconds() - cpu0
+	if sys1 := readSysSnap(); opt.role == "send" {
+		if busy, ok := sys1.busySince(sys0); ok {
+			res.SysCPUSeconds, res.SysWindowS = &busy, sys1.at.Sub(sys0.at).Seconds()
+		}
+	}
 	res.Mallocs = ms1.Mallocs - ms0.Mallocs
 	res.AllocBytes = ms1.TotalAlloc - ms0.TotalAlloc
 	res.Goroutines = runtime.NumGoroutine()

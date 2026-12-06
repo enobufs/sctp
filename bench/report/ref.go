@@ -46,6 +46,24 @@ func timeouts(r run) float64 {
 
 func cpuMs(r run) float64 { return (r.send.CPUSeconds + r.recv.CPUSeconds) * 1e3 }
 
+// idleCPU is the machine's background CPU rate measured by ref.sh before the runs
+// (baseline.json), subtracted from each run's system CPU.
+type idleCPU struct {
+	Busy float64 `json:"idle_busy_cpu_per_s"`
+}
+
+var idle idleCPU //nolint:gochecknoglobals // set once by refReport
+
+// sysMs is machine-wide CPU (all processes, kernel and softirq) over the sender's
+// run, minus the idle baseline for the same wall time. NaN if not recorded.
+func sysMs(r run) float64 {
+	if r.send.SysCPUSeconds == nil {
+		return math.NaN()
+	}
+
+	return (*r.send.SysCPUSeconds - idle.Busy*r.send.SysWindowS) * 1e3
+}
+
 func rssMB(r run) float64 { return math.Max(r.send.MaxRSSKB, r.recv.MaxRSSKB) / 1024 }
 
 //nolint:gochecknoglobals
@@ -64,7 +82,8 @@ var (
 		{"rtx − drops (≈ spurious)", "", false, func(r run) float64 { return r.send.RetransPkts - refDrops(r) }, nil},
 		{"sender pkts/MB", "", false, func(r run) float64 { return r.send.PktsOut / mb(r) }, nil},
 		{"receiver pkts/MB (acks)", "", false, func(r run) float64 { return r.recv.PktsOut / mb(r) }, nil},
-		{"CPU (both)", "ms/MB", false, func(r run) float64 { return cpuMs(r) / mb(r) }, nil},
+		{"system CPU", "ms/MB", false, func(r run) float64 { return sysMs(r) / mb(r) }, nil},
+		{"process CPU (both)", "ms/MB", false, func(r run) float64 { return cpuMs(r) / mb(r) }, nil},
 		{"allocs (both)", "/MB", false, func(r run) float64 { return (r.send.Mallocs + r.recv.Mallocs) / mb(r) }, nil},
 		{"peak RSS", "MB", false, rssMB, nil},
 	}
@@ -74,7 +93,8 @@ var (
 		{"latency max", "ms", false, func(r run) float64 { return r.recv.LatMaxMs }, nil},
 		{"sender pkts/msg", "", false, func(r run) float64 { return r.send.PktsOut / r.recv.Messages }, nil},
 		{"receiver pkts/msg (acks)", "", false, func(r run) float64 { return r.recv.PktsOut / r.recv.Messages }, nil},
-		{"CPU (both)", "ms", false, cpuMs, nil},
+		{"system CPU", "ms", false, sysMs, nil},
+		{"process CPU (both)", "ms", false, cpuMs, nil},
 		{"allocs (both)", "/msg", false, func(r run) float64 { return (r.send.Mallocs + r.recv.Mallocs) / r.recv.Messages }, nil},
 		{"peak RSS", "MB", false, rssMB, nil},
 	}
@@ -87,7 +107,8 @@ var (
 		{"retransmitted pkts", "", false, func(r run) float64 { return r.send.RetransPkts }, nil},
 		{"data-path drops", "pkts", false, refDrops, nil},
 		{"sender pkts/msg", "", false, func(r run) float64 { return r.send.PktsOut / r.recv.Messages }, nil},
-		{"CPU (both)", "ms", false, cpuMs, nil},
+		{"system CPU", "ms", false, sysMs, nil},
+		{"process CPU (both)", "ms", false, cpuMs, nil},
 		{"peak RSS", "MB", false, rssMB, nil},
 	}
 )
@@ -97,6 +118,10 @@ func refReport(dir, title, meta, docs string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	idle = idleCPU{}
+	if b, rerr := os.ReadFile(filepath.Join(dir, "baseline.json")); rerr == nil { //nolint:gosec
+		_ = json.Unmarshal(b, &idle)
+	}
 	var sb, fair strings.Builder
 	fmt.Fprintf(&sb, "## %s\n\n", title)
 	if meta != "" {
@@ -104,9 +129,12 @@ func refReport(dir, title, meta, docs string) (string, error) {
 	}
 	sb.WriteString("Median of N runs per transport; **bold** = best in the row; *sctp ÷ best* > 1 means pion/sctp " +
 		"needs more (or, for ↑ rows, achieves less) than the best transport. Packets are ~1228 bytes on the wire " +
-		"for every transport. Kernel TCP's CPU is mostly spent in softirq and not attributed to the process, and its " +
-		"allocations are only the harness's: compare CPU and allocations between sctp and quic only. quic-go's CPU " +
-		"includes TLS 1.3 encryption.")
+		"for every transport. **System CPU** is the whole machine's busy time (CPUs × wall time − idle, from " +
+		"/proc/stat) over the sender's run, minus the idle rate measured before the runs " +
+		fmt.Sprintf("(%.0f ms/s)", idle.Busy*1e3) + ": it counts kernel TCP's softirq work and the router's " +
+		"netem work, so it compares all transports. **Process CPU** (getrusage of sender + receiver) misses " +
+		"softirq, and allocations are only the harness's for kernel TCP: compare those between sctp and quic " +
+		"only. quic-go's CPU includes TLS 1.3 encryption.")
 	if docs != "" {
 		fmt.Fprintf(&sb, " [Reference scenarios](%s#reference-tcp-and-quic)", docs)
 	}

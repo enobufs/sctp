@@ -279,10 +279,14 @@ the control (two identical kernel flows should share ~50/50).
 **Reading the table.** Columns are medians; **bold** is the best per row; *sctp ÷ best* > 1 means
 pion/sctp needs that factor more (time, packets, CPU) or achieves that factor less (↑ rows).
 
-- **Compare CPU and allocations only between `sctp` and `quic`.** Kernel TCP does most of its work in
-  softirq, which isn't attributed to the process, and its allocations are only the harness's.
+- **`system CPU` compares all transports; `process CPU` and allocations only `sctp` vs `quic`.**
+  System CPU is the whole machine's busy time over the sender's run (CPUs × wall − idle, from
+  `/proc/stat`), minus the idle rate `ref.sh` measures before the runs (`baseline.json`). It
+  includes kernel TCP's softirq work, which `getrusage` doesn't attribute to the process, and the
+  router's netem work. Rate-limited scenarios carry a fixed per-second cost for every transport
+  (harness cwnd sampler, Go runtime timers), so there compare differences rather than ratios.
   quic-go's CPU includes TLS 1.3 encryption, which raw SCTP here doesn't pay (a DataChannel pays it
-  in DTLS).
+  in DTLS). See [DESIGN.md](DESIGN.md) D11 for why busy time is derived from idle time.
 - `timeouts` is `n/a` for QUIC: quic-go exposes no PTO/persistent-congestion counter. TCP's is
   `tcpi_total_rto` (Linux ≥ 6.7).
 - `retransmitted pkts`: SCTP retransmitted DATA chunks, TCP retransmitted segments, QUIC packets
