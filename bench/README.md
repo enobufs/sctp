@@ -283,7 +283,9 @@ pion/sctp needs that factor more (time, packets, CPU) or achieves that factor le
   System CPU is the whole machine's busy time over the sender's run (CPUs × wall − idle, from
   `/proc/stat`), minus the idle rate `ref.sh` measures before the runs (`baseline.json`). It
   includes kernel TCP's softirq work, which `getrusage` doesn't attribute to the process, and the
-  router's netem work. Rate-limited scenarios carry a fixed per-second cost for every transport
+  router's netem work. It's n/a for runs where the idle allowance is over 2/3 of the measurement:
+  the runner's background varies ~35–110 ms/s between runs, which swamps slow lossy runs (they
+  do ~10–50 ms/s of transport work). Rate-limited scenarios carry a fixed per-second cost for every transport
   (harness cwnd sampler, Go runtime timers), so there compare differences rather than ratios.
   quic-go's CPU includes TLS 1.3 encryption, which raw SCTP here doesn't pay (a DataChannel pays it
   in DTLS). See [DESIGN.md](DESIGN.md) D11 for why busy time is derived from idle time.

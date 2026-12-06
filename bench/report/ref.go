@@ -54,14 +54,25 @@ type idleCPU struct {
 
 var idle idleCPU //nolint:gochecknoglobals // set once by refReport
 
+// maxIdleShare: above this fraction of a run's raw busy time, the subtracted idle
+// baseline dominates and the result is background noise. On GitHub runners the
+// background varies ~35–110 ms/s between runs, while slow lossy runs do only
+// ~10–50 ms/s of transport work (some came out negative).
+const maxIdleShare = 2.0 / 3
+
 // sysMs is machine-wide CPU (all processes, kernel and softirq) over the sender's
-// run, minus the idle baseline for the same wall time. NaN if not recorded.
+// run, minus the idle baseline for the same wall time. NaN if not recorded or
+// if the baseline is most of the measurement.
 func sysMs(r run) float64 {
 	if r.send.SysCPUSeconds == nil {
 		return math.NaN()
 	}
+	raw, bg := *r.send.SysCPUSeconds, idle.Busy*r.send.SysWindowS
+	if bg > maxIdleShare*raw {
+		return math.NaN()
+	}
 
-	return (*r.send.SysCPUSeconds - idle.Busy*r.send.SysWindowS) * 1e3
+	return (raw - bg) * 1e3
 }
 
 func rssMB(r run) float64 { return math.Max(r.send.MaxRSSKB, r.recv.MaxRSSKB) / 1024 }
@@ -132,7 +143,9 @@ func refReport(dir, title, meta, docs string) (string, error) {
 		"for every transport. **System CPU** is the whole machine's busy time (CPUs × wall time − idle, from " +
 		"/proc/stat) over the sender's run, minus the idle rate measured before the runs " +
 		fmt.Sprintf("(%.0f ms/s)", idle.Busy*1e3) + ": it counts kernel TCP's softirq work and the router's " +
-		"netem work, so it compares all transports. **Process CPU** (getrusage of sender + receiver) misses " +
+		"netem work, so it compares all transports. It is n/a if, in any run, that idle allowance is over " +
+		fmt.Sprintf("%.0f%%", maxIdleShare*100) + " of the measurement: in slow, mostly idle runs the " +
+		"machine's background load swamps the transport's work. **Process CPU** (getrusage of sender + receiver) misses " +
 		"softirq, and allocations are only the harness's for kernel TCP: compare those between sctp and quic " +
 		"only. quic-go's CPU includes TLS 1.3 encryption.")
 	if docs != "" {
@@ -244,6 +257,8 @@ func refTable(dir, name, docs string) string { //nolint:cyclop
 		}
 		vals := make([]float64, len(cols))
 		for i, c := range cols {
+			// One n/a run makes the cell n/a: aggregating only the remaining runs
+			// would bias it (e.g. system CPU keeps exactly the noisiest runs).
 			v := make([]float64, 0, len(runs[c]))
 			for _, r := range runs[c] {
 				if x := m.fn(r); !math.IsNaN(x) && !math.IsInf(x, 0) {
@@ -251,7 +266,7 @@ func refTable(dir, name, docs string) string { //nolint:cyclop
 				}
 			}
 			vals[i] = math.NaN()
-			if len(v) > 0 {
+			if len(v) == len(runs[c]) {
 				vals[i] = agg(v)
 			}
 		}
