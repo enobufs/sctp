@@ -293,7 +293,10 @@ pion/sctp needs that factor more (time, packets, CPU) or achieves that factor le
   `tcpi_total_rto` (Linux ≥ 6.7).
 - `retransmitted pkts`: SCTP retransmitted DATA chunks, TCP retransmitted segments, QUIC packets
   declared lost.
-- `receiver pkts` are acknowledgements (plus the few replies), i.e. ACK overhead.
+- `receiver pkts` are acknowledgements (plus the few replies). The row is informational, with no
+  best: on a clean path fewer ACKs cost less (quic-go acks ~1 in 20 packets, TCP 1 in 5–7, pion
+  ~1 in 4.5), but under loss or reordering TCP sends a duplicate ACK per out-of-order segment, so a
+  low count there can mean slower loss feedback rather than efficiency.
 - `peak RSS` is the larger of the two processes' maximum resident set size.
 
 Run it locally:

@@ -32,6 +32,9 @@ type refMetric struct {
 	// fn returns NaN when the transport doesn't expose the value.
 	fn  func(r run) float64
 	agg func([]float64) float64
+	// info rows have no better direction (e.g. ACK counts: fewer is cheaper on a
+	// clean path but can mean slower loss feedback under loss): no bold, no ratio.
+	info bool
 }
 
 func refDrops(r run) float64 { return r.net.DataPathDrops + r.net.SocketDrops }
@@ -80,47 +83,47 @@ func rssMB(r run) float64 { return math.Max(r.send.MaxRSSKB, r.recv.MaxRSSKB) / 
 //nolint:gochecknoglobals
 var (
 	refBottleneck = []refMetric{
-		{"link utilization", "%", true, func(r run) float64 { return r.recv.GoodputMbps / r.net.BottleneckMbps * 100 }, nil},
-		{"sender SRTT mean", "ms", false, func(r run) float64 { return r.send.SRTTMeanMs }, nil},
-		{"sender SRTT p95", "ms", false, func(r run) float64 { return r.send.SRTTP95Ms }, nil},
+		{"link utilization", "%", true, func(r run) float64 { return r.recv.GoodputMbps / r.net.BottleneckMbps * 100 }, nil, false},
+		{"sender SRTT mean", "ms", false, func(r run) float64 { return r.send.SRTTMeanMs }, nil, false},
+		{"sender SRTT p95", "ms", false, func(r run) float64 { return r.send.SRTTP95Ms }, nil, false},
 	}
 	refBulk = []refMetric{
-		{"goodput", "Mbps", true, func(r run) float64 { return r.recv.GoodputMbps }, nil},
-		{"completion", "s", false, func(r run) float64 { return r.recv.CompletionS }, nil},
-		{"timeouts (mean/run)", "", false, timeouts, mean},
-		{"retransmitted pkts", "", false, func(r run) float64 { return r.send.RetransPkts }, nil},
-		{"data-path drops", "pkts", false, refDrops, nil},
-		{"rtx − drops (≈ spurious)", "", false, func(r run) float64 { return r.send.RetransPkts - refDrops(r) }, nil},
-		{"sender pkts/MB", "", false, func(r run) float64 { return r.send.PktsOut / mb(r) }, nil},
-		{"receiver pkts/MB (acks)", "", false, func(r run) float64 { return r.recv.PktsOut / mb(r) }, nil},
-		{"system CPU", "ms/MB", false, func(r run) float64 { return sysMs(r) / mb(r) }, nil},
-		{"process CPU (both)", "ms/MB", false, func(r run) float64 { return cpuMs(r) / mb(r) }, nil},
-		{"allocs (both)", "/MB", false, func(r run) float64 { return (r.send.Mallocs + r.recv.Mallocs) / mb(r) }, nil},
-		{"peak RSS", "MB", false, rssMB, nil},
+		{"goodput", "Mbps", true, func(r run) float64 { return r.recv.GoodputMbps }, nil, false},
+		{"completion", "s", false, func(r run) float64 { return r.recv.CompletionS }, nil, false},
+		{"timeouts (mean/run)", "", false, timeouts, mean, false},
+		{"retransmitted pkts", "", false, func(r run) float64 { return r.send.RetransPkts }, nil, false},
+		{"data-path drops", "pkts", false, refDrops, nil, false},
+		{"rtx − drops (≈ spurious)", "", false, func(r run) float64 { return r.send.RetransPkts - refDrops(r) }, nil, false},
+		{"sender pkts/MB", "", false, func(r run) float64 { return r.send.PktsOut / mb(r) }, nil, false},
+		{"receiver pkts/MB (acks; informational)", "", false, func(r run) float64 { return r.recv.PktsOut / mb(r) }, nil, true},
+		{"system CPU", "ms/MB", false, func(r run) float64 { return sysMs(r) / mb(r) }, nil, false},
+		{"process CPU (both)", "ms/MB", false, func(r run) float64 { return cpuMs(r) / mb(r) }, nil, false},
+		{"allocs (both)", "/MB", false, func(r run) float64 { return (r.send.Mallocs + r.recv.Mallocs) / mb(r) }, nil, false},
+		{"peak RSS", "MB", false, rssMB, nil, false},
 	}
 	refSmall = []refMetric{
-		{"latency p50", "ms", false, func(r run) float64 { return r.recv.LatP50Ms }, nil},
-		{"latency p99", "ms", false, func(r run) float64 { return r.recv.LatP99Ms }, nil},
-		{"latency max", "ms", false, func(r run) float64 { return r.recv.LatMaxMs }, nil},
-		{"sender pkts/msg", "", false, func(r run) float64 { return r.send.PktsOut / r.recv.Messages }, nil},
-		{"receiver pkts/msg (acks)", "", false, func(r run) float64 { return r.recv.PktsOut / r.recv.Messages }, nil},
-		{"system CPU", "ms", false, sysMs, nil},
-		{"process CPU (both)", "ms", false, cpuMs, nil},
-		{"allocs (both)", "/msg", false, func(r run) float64 { return (r.send.Mallocs + r.recv.Mallocs) / r.recv.Messages }, nil},
-		{"peak RSS", "MB", false, rssMB, nil},
+		{"latency p50", "ms", false, func(r run) float64 { return r.recv.LatP50Ms }, nil, false},
+		{"latency p99", "ms", false, func(r run) float64 { return r.recv.LatP99Ms }, nil, false},
+		{"latency max", "ms", false, func(r run) float64 { return r.recv.LatMaxMs }, nil, false},
+		{"sender pkts/msg", "", false, func(r run) float64 { return r.send.PktsOut / r.recv.Messages }, nil, false},
+		{"receiver pkts/msg (acks; informational)", "", false, func(r run) float64 { return r.recv.PktsOut / r.recv.Messages }, nil, true},
+		{"system CPU", "ms", false, sysMs, nil, false},
+		{"process CPU (both)", "ms", false, cpuMs, nil, false},
+		{"allocs (both)", "/msg", false, func(r run) float64 { return (r.send.Mallocs + r.recv.Mallocs) / r.recv.Messages }, nil, false},
+		{"peak RSS", "MB", false, rssMB, nil, false},
 	}
 	refBurst = []refMetric{
-		{"burst time p50", "ms", false, func(r run) float64 { return r.send.BurstP50Ms }, nil},
-		{"burst time p90", "ms", false, func(r run) float64 { return r.send.BurstP90Ms }, nil},
-		{"burst time p99", "ms", false, func(r run) float64 { return r.send.BurstP99Ms }, nil},
-		{"burst time max", "ms", false, func(r run) float64 { return r.send.BurstMaxMs }, nil},
-		{"timeouts (mean/run)", "", false, timeouts, mean},
-		{"retransmitted pkts", "", false, func(r run) float64 { return r.send.RetransPkts }, nil},
-		{"data-path drops", "pkts", false, refDrops, nil},
-		{"sender pkts/msg", "", false, func(r run) float64 { return r.send.PktsOut / r.recv.Messages }, nil},
-		{"system CPU", "ms", false, sysMs, nil},
-		{"process CPU (both)", "ms", false, cpuMs, nil},
-		{"peak RSS", "MB", false, rssMB, nil},
+		{"burst time p50", "ms", false, func(r run) float64 { return r.send.BurstP50Ms }, nil, false},
+		{"burst time p90", "ms", false, func(r run) float64 { return r.send.BurstP90Ms }, nil, false},
+		{"burst time p99", "ms", false, func(r run) float64 { return r.send.BurstP99Ms }, nil, false},
+		{"burst time max", "ms", false, func(r run) float64 { return r.send.BurstMaxMs }, nil, false},
+		{"timeouts (mean/run)", "", false, timeouts, mean, false},
+		{"retransmitted pkts", "", false, func(r run) float64 { return r.send.RetransPkts }, nil, false},
+		{"data-path drops", "pkts", false, refDrops, nil, false},
+		{"sender pkts/msg", "", false, func(r run) float64 { return r.send.PktsOut / r.recv.Messages }, nil, false},
+		{"system CPU", "ms", false, sysMs, nil, false},
+		{"process CPU (both)", "ms", false, cpuMs, nil, false},
+		{"peak RSS", "MB", false, rssMB, nil, false},
 	}
 )
 
@@ -139,7 +142,8 @@ func refReport(dir, title, meta, docs string) (string, error) {
 		fmt.Fprintf(&sb, "%s\n\n", meta)
 	}
 	sb.WriteString("Median of N runs per transport; **bold** = best in the row; *sctp ÷ best* > 1 means pion/sctp " +
-		"needs more (or, for ↑ rows, achieves less) than the best transport. Packets are ~1228 bytes on the wire " +
+		"needs more (or, for ↑ rows, achieves less) than the best transport. *Informational* rows have no " +
+		"best: fewer ACKs cost less on a clean path but can mean slower loss feedback under loss. Packets are ~1228 bytes on the wire " +
 		"for every transport. **System CPU** is the whole machine's busy time (CPUs × wall time − idle, from " +
 		"/proc/stat) over the sender's run, minus the idle rate measured before the runs " +
 		fmt.Sprintf("(%.0f ms/s)", idle.Busy*1e3) + ": it counts kernel TCP's softirq work and the router's " +
@@ -292,14 +296,14 @@ func refTable(dir, name, docs string) string { //nolint:cyclop
 			switch {
 			case math.IsNaN(v):
 				sb.WriteString(" n/a |")
-			case i == best && countValid(vals) > 1:
+			case i == best && countValid(vals) > 1 && !m.info:
 				fmt.Fprintf(&sb, " **%s** |", fmtNum(v))
 			default:
 				fmt.Fprintf(&sb, " %s |", fmtNum(v))
 			}
 		}
 		ratio := ""
-		if cols[0] == "sctp" && best >= 0 && !math.IsNaN(vals[0]) && vals[best] != 0 {
+		if cols[0] == "sctp" && !m.info && best >= 0 && !math.IsNaN(vals[0]) && vals[best] != 0 {
 			r := vals[0] / vals[best]
 			if m.higherBetter && vals[0] != 0 {
 				r = vals[best] / vals[0]
