@@ -66,14 +66,14 @@ type countingConn struct {
 
 	mu      sync.Mutex
 	st      WireStats
-	sent    map[uint32]*tsnState
+	sent    map[uint32]tsnState // values, not pointers: no allocation per chunk
 	tsn0    uint32
 	haveTSN bool
 	drop    *dropRules
 }
 
 func newCountingConn(c net.Conn, drop *dropRules) *countingConn {
-	return &countingConn{Conn: c, sent: make(map[uint32]*tsnState, 1<<16), drop: drop}
+	return &countingConn{Conn: c, sent: make(map[uint32]tsnState, 1<<16), drop: drop}
 }
 
 func (c *countingConn) Read(b []byte) (int, error) {
@@ -108,11 +108,8 @@ func (c *countingConn) Write(b []byte) (int, error) {
 			if !c.haveTSN {
 				c.tsn0, c.haveTSN = tsn, true
 			}
-			s := c.sent[tsn]
-			if s == nil {
-				s = &tsnState{}
-				c.sent[tsn] = s
-			} else {
+			s, seen := c.sent[tsn]
+			if seen {
 				c.st.RtxChunksOut++
 				d := float64(now.Sub(s.last).Microseconds()) / 1e3
 				if s.sends == 1 {
@@ -127,6 +124,7 @@ func (c *countingConn) Write(b []byte) (int, error) {
 			}
 			s.sends++
 			s.last = now
+			c.sent[tsn] = s
 		case ctSACK:
 			c.st.SACKsOut++
 		case ctFwdTSN, ctIFwdTSN:

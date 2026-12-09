@@ -279,7 +279,10 @@ the control (two identical kernel flows should share ~50/50).
 **Reading the table.** Columns are medians; **bold** is the best per row; *sctp ÷ best* > 1 means
 pion/sctp needs that factor more (time, packets, CPU) or achieves that factor less (↑ rows).
 
-- **`system CPU` compares all transports; `process CPU` and allocations only `sctp` vs `quic`.**
+- **`system CPU` compares all transports; `process CPU` only `sctp` vs `quic`. Allocations and
+  peak RSS are n/a for kernel TCP:** its memory is kernel memory (skbs, socket buffers), and the Go
+  counters would measure only the harness (~8 allocs/MB). For sctp and quic they are the libraries'
+  own: the harness's wire counter allocates nothing per packet.
   System CPU is the whole machine's busy time over the sender's run (CPUs × wall − idle, from
   `/proc/stat`), minus the idle rate `ref.sh` measures before the runs (`baseline.json`). It
   includes kernel TCP's softirq work, which `getrusage` doesn't attribute to the process, and the

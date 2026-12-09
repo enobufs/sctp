@@ -78,6 +78,19 @@ func sysMs(r run) float64 {
 	return (raw - bg) * 1e3
 }
 
+// userspaceOnly makes a metric n/a for kernel TCP: its stack's memory is kernel
+// memory (skbs, socket buffers), so Go allocations and process RSS measure only
+// the harness there, not the transport.
+func userspaceOnly(fn func(r run) float64) func(r run) float64 {
+	return func(r run) float64 {
+		if r.send.Transport == "tcp" {
+			return math.NaN()
+		}
+
+		return fn(r)
+	}
+}
+
 func rssMB(r run) float64 { return math.Max(r.send.MaxRSSKB, r.recv.MaxRSSKB) / 1024 }
 
 //nolint:gochecknoglobals
@@ -98,8 +111,8 @@ var (
 		{"receiver pkts/MB (acks; informational)", "", false, func(r run) float64 { return r.recv.PktsOut / mb(r) }, nil, true},
 		{"system CPU", "ms/MB", false, func(r run) float64 { return sysMs(r) / mb(r) }, nil, false},
 		{"process CPU (both)", "ms/MB", false, func(r run) float64 { return cpuMs(r) / mb(r) }, nil, false},
-		{"allocs (both)", "/MB", false, func(r run) float64 { return (r.send.Mallocs + r.recv.Mallocs) / mb(r) }, nil, false},
-		{"peak RSS", "MB", false, rssMB, nil, false},
+		{"allocs (both)", "/MB", false, userspaceOnly(func(r run) float64 { return (r.send.Mallocs + r.recv.Mallocs) / mb(r) }), nil, false},
+		{"peak RSS", "MB", false, userspaceOnly(rssMB), nil, false},
 	}
 	refSmall = []refMetric{
 		{"latency p50", "ms", false, func(r run) float64 { return r.recv.LatP50Ms }, nil, false},
@@ -109,8 +122,8 @@ var (
 		{"receiver pkts/msg (acks; informational)", "", false, func(r run) float64 { return r.recv.PktsOut / r.recv.Messages }, nil, true},
 		{"system CPU", "ms", false, sysMs, nil, false},
 		{"process CPU (both)", "ms", false, cpuMs, nil, false},
-		{"allocs (both)", "/msg", false, func(r run) float64 { return (r.send.Mallocs + r.recv.Mallocs) / r.recv.Messages }, nil, false},
-		{"peak RSS", "MB", false, rssMB, nil, false},
+		{"allocs (both)", "/msg", false, userspaceOnly(func(r run) float64 { return (r.send.Mallocs + r.recv.Mallocs) / r.recv.Messages }), nil, false},
+		{"peak RSS", "MB", false, userspaceOnly(rssMB), nil, false},
 	}
 	refBurst = []refMetric{
 		{"burst time p50", "ms", false, func(r run) float64 { return r.send.BurstP50Ms }, nil, false},
@@ -123,7 +136,7 @@ var (
 		{"sender pkts/msg", "", false, func(r run) float64 { return r.send.PktsOut / r.recv.Messages }, nil, false},
 		{"system CPU", "ms", false, sysMs, nil, false},
 		{"process CPU (both)", "ms", false, cpuMs, nil, false},
-		{"peak RSS", "MB", false, rssMB, nil, false},
+		{"peak RSS", "MB", false, userspaceOnly(rssMB), nil, false},
 	}
 )
 
@@ -150,8 +163,8 @@ func refReport(dir, title, meta, docs string) (string, error) {
 		"netem work, so it compares all transports. It is n/a if, in any run, that idle allowance is over " +
 		fmt.Sprintf("%.0f%%", maxIdleShare*100) + " of the measurement: in slow, mostly idle runs the " +
 		"machine's background load swamps the transport's work. **Process CPU** (getrusage of sender + receiver) misses " +
-		"softirq, and allocations are only the harness's for kernel TCP: compare those between sctp and quic " +
-		"only. quic-go's CPU includes TLS 1.3 encryption.")
+		"softirq. Allocations and peak RSS are n/a for kernel TCP (its memory is kernel memory; Go counters " +
+		"would measure only the harness). quic-go's CPU includes TLS 1.3 encryption.")
 	if docs != "" {
 		fmt.Fprintf(&sb, " [Reference scenarios](%s#reference-tcp-and-quic)", docs)
 	}
